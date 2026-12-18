@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet("auto", "winget", "choco", "scoop")]
     [string]$PythonInstallMethod = "auto",
 
@@ -29,6 +29,7 @@
     [switch]$InstallAiSpeechBrain,
     [switch]$InstallAiVosk,
     [switch]$InstallAiAeneas,
+    [switch]$InstallAiXtts,
     [switch]$SkipAiSelectionPrompt,
 
     [switch]$InteractiveMenu,
@@ -50,7 +51,15 @@
 
     # Uninstall only the AI/IMDB extras: torch, openai-whisper, pysubs2,
     # cinemagoer, plus the downloaded Whisper model cache on disk.
-    [switch]$UninstallAI
+    [switch]$UninstallAI,
+
+    # Full uninstall mode: also allow removing system packages that existed
+    # before this installer was first run.
+    [switch]$UninstallIncludePreexisting,
+
+    # Hardware acceleration: auto-detect NVIDIA GPU, or force CPU/CUDA
+    [ValidateSet("auto", "cuda", "cpu")]
+    [string]$HardwareAccel = "auto"
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,6 +84,12 @@ $script:LastPackageInstallError = ""
 $script:verboseLogPath = ""          # Set after $scriptDir is resolved
 $script:PipBackendForRequirements = ""  # Backend used for requirements.txt
 $script:PipBackendForAI = ""            # Backend used for AI packages
+$script:RequestedUninstall = [bool]$Uninstall
+$script:RequestedUninstallAI = [bool]$UninstallAI
+$script:InstallerScratchRoot = ""
+$script:HardwareAccel = [string]$HardwareAccel
+$script:DetectedNvidiaGpu = $false
+$script:CudaIndexUrl = "https://download.pytorch.org/whl/cpu"
 
 # On PowerShell 7+, do not treat native command stderr text (warnings) as a
 # terminating error. The script already validates native command exit codes.
@@ -82,7 +97,7 @@ if ($null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Error
     $PSNativeCommandUseErrorActionPreference = $false
 }
 
-function Cleanup-InstallerArtifacts {
+function Clear-InstallerArtifacts {
     if ($KeepInstallArtifacts) {
         return
     }
@@ -99,6 +114,19 @@ function Cleanup-InstallerArtifacts {
 }
 
 function Remove-PathRobust {
+        # Validate script execution environment
+        if ($PSVersionTable.PSVersion.Major -lt 5) {
+            Write-Host "ERROR: This script requires PowerShell 5.0 or later." -ForegroundColor Red
+            Write-Host "Your version: $($PSVersionTable.PSVersion)" -ForegroundColor Red
+            exit 1
+        }
+
+        # Check if running in PowerShell ISE (not recommended)
+        if ($PROFILE -and $PROFILE -match "ISE") {
+            Write-Host "WARNING: Running in PowerShell ISE may cause issues." -ForegroundColor Yellow
+            Write-Host "          For best results, run this script in PowerShell Console instead." -ForegroundColor Yellow
+            Write-Host "" -ForegroundColor Yellow
+        }
     param([string]$Path)
 
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
@@ -166,7 +194,7 @@ trap {
     if ($script:verboseLogPath -and (Test-Path $script:verboseLogPath)) {
         Write-Host "Verbose log with full details: $($script:verboseLogPath)" -ForegroundColor Cyan
     }
-    Cleanup-InstallerArtifacts
+    Clear-InstallerArtifacts
     Write-Host "The window will stay open so you can read the error above." -ForegroundColor Yellow
     if (-not $NoPause) {
         Read-Host "Press Enter to close"
@@ -220,8 +248,10 @@ function Write-VerboseLogBanner {
         Add-Content -Path $script:verboseLogPath -Value "" -Encoding UTF8 -ErrorAction SilentlyContinue
         Add-Content -Path $script:verboseLogPath -Value $banner -Encoding UTF8 -ErrorAction SilentlyContinue
     } catch { }
-    # Also emit to host so transcript captures the timestamp
-    Write-Host "[$ts] $Message" -ForegroundColor DarkGray
+    # Emit phase banners to console only in verbose mode.
+    if (-not $script:QuietOutput) {
+        Write-Host "[$ts] $Message" -ForegroundColor DarkGray
+    }
 }
 
 function Test-CommandAvailable {
@@ -229,53 +259,56 @@ function Test-CommandAvailable {
     return [bool](Get-Command $CommandName -ErrorAction SilentlyContinue)
 }
 
-function Build-ScriptRelaunchArgs {
-    $args = @(
+function New-ScriptRelaunchArgs {
+    $relaunchArgs = @(
         "-PythonInstallMethod", [string]$PythonInstallMethod,
         "-FfmpegInstallMethod", [string]$FfmpegInstallMethod,
         "-ToolInstallMethod", [string]$ToolInstallMethod,
         "-PythonPackageInstallBackend", [string]$script:PythonPackageInstallBackend,
-        "-WingetInstallScope", [string]$script:WingetInstallScope
+        "-WingetInstallScope", [string]$script:WingetInstallScope,
+        "-HardwareAccel", [string]$script:HardwareAccel
     )
 
     if ($script:WingetInstallLocation) {
-        $args += "-WingetInstallLocation", ([string]$script:WingetInstallLocation)
+        $relaunchArgs += "-WingetInstallLocation", ([string]$script:WingetInstallLocation)
     }
     if ($script:ChocoCacheLocation) {
-        $args += "-ChocoCacheLocation", ([string]$script:ChocoCacheLocation)
+        $relaunchArgs += "-ChocoCacheLocation", ([string]$script:ChocoCacheLocation)
     }
 
-    if ($InstallAiAll) { $args += "-InstallAiAll" }
-    if ($InstallAiOpenAIWhisper) { $args += "-InstallAiOpenAIWhisper" }
-    if ($InstallAiFasterWhisper) { $args += "-InstallAiFasterWhisper" }
-    if ($InstallAiWhisperX) { $args += "-InstallAiWhisperX" }
-    if ($InstallAiStableTs) { $args += "-InstallAiStableTs" }
-    if ($InstallAiWhisperTimestamped) { $args += "-InstallAiWhisperTimestamped" }
-    if ($InstallAiSpeechBrain) { $args += "-InstallAiSpeechBrain" }
-    if ($InstallAiVosk) { $args += "-InstallAiVosk" }
-    if ($InstallAiAeneas) { $args += "-InstallAiAeneas" }
+    if ($InstallAiAll) { $relaunchArgs += "-InstallAiAll" }
+    if ($InstallAiOpenAIWhisper) { $relaunchArgs += "-InstallAiOpenAIWhisper" }
+    if ($InstallAiFasterWhisper) { $relaunchArgs += "-InstallAiFasterWhisper" }
+    if ($InstallAiWhisperX) { $relaunchArgs += "-InstallAiWhisperX" }
+    if ($InstallAiStableTs) { $relaunchArgs += "-InstallAiStableTs" }
+    if ($InstallAiWhisperTimestamped) { $relaunchArgs += "-InstallAiWhisperTimestamped" }
+    if ($InstallAiSpeechBrain) { $relaunchArgs += "-InstallAiSpeechBrain" }
+    if ($InstallAiVosk) { $relaunchArgs += "-InstallAiVosk" }
+    if ($InstallAiAeneas) { $relaunchArgs += "-InstallAiAeneas" }
+    if ($InstallAiXtts) { $relaunchArgs += "-InstallAiXtts" }
 
-    if ($SkipAiSelectionPrompt) { $args += "-SkipAiSelectionPrompt" }
-    if ($InteractiveMenu) { $args += "-InteractiveMenu" }
-    if ($NoMenu) { $args += "-NoMenu" }
-    if ($DisableAutoPathBridge) { $args += "-DisableAutoPathBridge" }
-    if ($DisableClickSelection) { $args += "-DisableClickSelection" }
-    if ($NoPause) { $args += "-NoPause" }
-    if ($KeepInstallArtifacts) { $args += "-KeepInstallArtifacts" }
-    if ($QuietInstallOutput) { $args += "-QuietInstallOutput" }
-    if ($Uninstall) { $args += "-Uninstall" }
-    if ($UninstallAI) { $args += "-UninstallAI" }
-    if ($DisableAutoElevation) { $args += "-DisableAutoElevation" }
+    if ($SkipAiSelectionPrompt) { $relaunchArgs += "-SkipAiSelectionPrompt" }
+    if ($InteractiveMenu) { $relaunchArgs += "-InteractiveMenu" }
+    if ($NoMenu) { $relaunchArgs += "-NoMenu" }
+    if ($DisableAutoPathBridge) { $relaunchArgs += "-DisableAutoPathBridge" }
+    if ($DisableClickSelection) { $relaunchArgs += "-DisableClickSelection" }
+    if ($NoPause) { $relaunchArgs += "-NoPause" }
+    if ($KeepInstallArtifacts) { $relaunchArgs += "-KeepInstallArtifacts" }
+    if ($script:QuietOutput) { $relaunchArgs += "-QuietInstallOutput" }
+    if ($script:RequestedUninstall) { $relaunchArgs += "-Uninstall" }
+    if ($script:RequestedUninstallAI) { $relaunchArgs += "-UninstallAI" }
+    if ($UninstallIncludePreexisting) { $relaunchArgs += "-UninstallIncludePreexisting" }
+    if ($DisableAutoElevation) { $relaunchArgs += "-DisableAutoElevation" }
 
-    return @($args)
+    return @($relaunchArgs)
 }
 
 function Get-WingetInstallBaseArgs {
-    $args = @("--silent", "--accept-package-agreements", "--accept-source-agreements")
+    $baseArgs = @("--silent", "--accept-package-agreements", "--accept-source-agreements")
     if ($script:WingetInstallScope -eq "user" -or $script:WingetInstallScope -eq "machine") {
-        $args += "--scope", $script:WingetInstallScope
+        $baseArgs += "--scope", $script:WingetInstallScope
     }
-    return @($args)
+    return @($baseArgs)
 }
 
 function Invoke-WingetInstallCommand {
@@ -329,7 +362,7 @@ function Get-ChocoCommonArgs {
         [switch]$DisableCustomCache
     )
 
-    $args = @("-y")
+    $commonArgs = @("-y")
     if (-not $DisableCustomCache -and $script:ChocoCacheLocation) {
         $cache = [string]$script:ChocoCacheLocation
         $cache = $cache.Trim()
@@ -337,13 +370,13 @@ function Get-ChocoCommonArgs {
             if (-not (Test-Path -LiteralPath $cache)) {
                 New-Item -ItemType Directory -Path $cache -Force | Out-Null
             }
-            $args += "--cache-location", $cache
+            $commonArgs += "--cache-location", $cache
         }
     }
-    return @($args)
+    return @($commonArgs)
 }
 
-function Refresh-ProcessPathFromRegistry {
+function Update-ProcessPathFromRegistry {
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
     $env:Path = "$machinePath;$userPath"
@@ -371,7 +404,7 @@ function Set-UserPathEntries {
     }
 
     [System.Environment]::SetEnvironmentVariable("Path", ($normalized -join ";"), "User")
-    Refresh-ProcessPathFromRegistry
+    Update-ProcessPathFromRegistry
 }
 
 function Add-UserPathEntry {
@@ -427,7 +460,7 @@ function New-MakeMKVCommandShim {
     return $shimPath
 }
 
-function Ensure-ToolCliReachable {
+function Set-ToolCliReachable {
     param(
         [string]$ToolCommand,
         [string]$DetectedBinaryPath,
@@ -475,7 +508,7 @@ function Ensure-ToolCliReachable {
         }
     }
 
-    Refresh-ProcessPathFromRegistry
+    Update-ProcessPathFromRegistry
     $reachable = [bool](Test-CommandAvailable $ToolCommand)
     if (-not $reason) {
         $reason = if ($reachable) { "reachable_after_refresh" } else { "not_reachable" }
@@ -502,6 +535,7 @@ function Set-AiSelectionFlagsFromKeys {
     $script:InstallAiSpeechBrain = $false
     $script:InstallAiVosk = $false
     $script:InstallAiAeneas = $false
+    $script:InstallAiXtts = $false
 
     foreach ($key in $SelectedKeys) {
         switch ($key) {
@@ -513,6 +547,7 @@ function Set-AiSelectionFlagsFromKeys {
             "speechbrain" { $script:InstallAiSpeechBrain = $true }
             "vosk" { $script:InstallAiVosk = $true }
             "aeneas" { $script:InstallAiAeneas = $true }
+            "xtts" { $script:InstallAiXtts = $true }
         }
     }
 
@@ -621,11 +656,15 @@ function Show-InteractiveInstallerControlPanel {
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Subtitle Tool Installer Control Panel"
-    $form.Size = New-Object System.Drawing.Size(980, 880)
-    $form.MinimumSize = New-Object System.Drawing.Size(940, 820)
+    $form.Size = New-Object System.Drawing.Size(980, 910)
+    $form.MinimumSize = New-Object System.Drawing.Size(940, 850)
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.KeyPreview = $true
     $form.AutoScroll = $true
+    # Keep the UI vertically scrollable on smaller displays and avoid horizontal scrolling.
+    $form.AutoScrollMinSize = New-Object System.Drawing.Size(0, 1020)
+    $form.HorizontalScroll.Enabled = $false
+    $form.HorizontalScroll.Visible = $false
 
     $titleLabel = New-Object System.Windows.Forms.Label
     $titleLabel.Text = "Configure install options, then click Continue"
@@ -636,7 +675,7 @@ function Show-InteractiveInstallerControlPanel {
     $form.Controls.Add($titleLabel)
 
     $shortcutLabel = New-Object System.Windows.Forms.Label
-    $shortcutLabel.Text = "Shortcuts: Ctrl+R Recommended, Ctrl+F Full AI, Ctrl+M Minimal, Enter Continue, Esc Cancel"
+    $shortcutLabel.Text = "Shortcuts: Ctrl+R Recommended, Ctrl+F Full AI, Ctrl+Shift+F Full Features, Ctrl+M Minimal, Enter Continue, Esc Cancel"
     $shortcutLabel.AutoSize = $false
     $shortcutLabel.Size = New-Object System.Drawing.Size(920, 22)
     $shortcutLabel.Location = New-Object System.Drawing.Point(20, 46)
@@ -803,9 +842,26 @@ function Show-InteractiveInstallerControlPanel {
 
     $txtWingetLocation = New-Object System.Windows.Forms.TextBox
     $txtWingetLocation.Location = New-Object System.Drawing.Point(250, 206)
-    $txtWingetLocation.Size = New-Object System.Drawing.Size(640, 24)
+    $txtWingetLocation.Size = New-Object System.Drawing.Size(542, 24)
     $txtWingetLocation.Text = [string]$script:WingetInstallLocation
     $toolsGroup.Controls.Add($txtWingetLocation)
+
+    $btnBrowseWingetLocation = New-Object System.Windows.Forms.Button
+    $btnBrowseWingetLocation.Text = "Browse..."
+    $btnBrowseWingetLocation.Location = New-Object System.Drawing.Point(800, 204)
+    $btnBrowseWingetLocation.Size = New-Object System.Drawing.Size(90, 28)
+    $btnBrowseWingetLocation.Add_Click({
+        $folderPicker = New-Object System.Windows.Forms.FolderBrowserDialog
+        $folderPicker.Description = "Choose winget install location"
+        $folderPicker.ShowNewFolderButton = $true
+        if (-not [string]::IsNullOrWhiteSpace([string]$txtWingetLocation.Text) -and (Test-Path -LiteralPath [string]$txtWingetLocation.Text)) {
+            $folderPicker.SelectedPath = [string]$txtWingetLocation.Text
+        }
+        if ($folderPicker.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $txtWingetLocation.Text = [string]$folderPicker.SelectedPath
+        }
+    })
+    $toolsGroup.Controls.Add($btnBrowseWingetLocation)
 
     $lblChocoCache = New-Object System.Windows.Forms.Label
     $lblChocoCache.Text = "Chocolatey cache location"
@@ -816,9 +872,26 @@ function Show-InteractiveInstallerControlPanel {
 
     $txtChocoCache = New-Object System.Windows.Forms.TextBox
     $txtChocoCache.Location = New-Object System.Drawing.Point(250, 240)
-    $txtChocoCache.Size = New-Object System.Drawing.Size(640, 24)
+    $txtChocoCache.Size = New-Object System.Drawing.Size(542, 24)
     $txtChocoCache.Text = [string]$script:ChocoCacheLocation
     $toolsGroup.Controls.Add($txtChocoCache)
+
+    $btnBrowseChocoCache = New-Object System.Windows.Forms.Button
+    $btnBrowseChocoCache.Text = "Browse..."
+    $btnBrowseChocoCache.Location = New-Object System.Drawing.Point(800, 238)
+    $btnBrowseChocoCache.Size = New-Object System.Drawing.Size(90, 28)
+    $btnBrowseChocoCache.Add_Click({
+        $folderPicker = New-Object System.Windows.Forms.FolderBrowserDialog
+        $folderPicker.Description = "Choose Chocolatey cache location"
+        $folderPicker.ShowNewFolderButton = $true
+        if (-not [string]::IsNullOrWhiteSpace([string]$txtChocoCache.Text) -and (Test-Path -LiteralPath [string]$txtChocoCache.Text)) {
+            $folderPicker.SelectedPath = [string]$txtChocoCache.Text
+        }
+        if ($folderPicker.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $txtChocoCache.Text = [string]$folderPicker.SelectedPath
+        }
+    })
+    $toolsGroup.Controls.Add($btnBrowseChocoCache)
 
     $lblPathWarning = New-Object System.Windows.Forms.Label
     $lblPathWarning.Text = "Warning: custom package locations are best effort only. Some winget/choco packages may ignore these settings."
@@ -846,7 +919,7 @@ function Show-InteractiveInstallerControlPanel {
 
     $chkRunUninstall = New-Object System.Windows.Forms.CheckBox
     $chkRunUninstall.Text = "Run full uninstall instead of install (removes venv + script-installed components)"
-    $chkRunUninstall.Checked = [bool]$Uninstall
+    $chkRunUninstall.Checked = [bool]$script:RequestedUninstall
     $chkRunUninstall.AutoSize = $false
     $chkRunUninstall.Size = New-Object System.Drawing.Size(900, 24)
     $chkRunUninstall.Location = New-Object System.Drawing.Point(20, 540)
@@ -854,39 +927,86 @@ function Show-InteractiveInstallerControlPanel {
 
     $chkRunUninstallAI = New-Object System.Windows.Forms.CheckBox
     $chkRunUninstallAI.Text = "Run AI-only uninstall instead of install (keeps core app dependencies)"
-    $chkRunUninstallAI.Checked = [bool]$UninstallAI
+    $chkRunUninstallAI.Checked = [bool]$script:RequestedUninstallAI
     $chkRunUninstallAI.AutoSize = $false
     $chkRunUninstallAI.Size = New-Object System.Drawing.Size(900, 24)
     $chkRunUninstallAI.Location = New-Object System.Drawing.Point(20, 564)
     $form.Controls.Add($chkRunUninstallAI)
 
+    $lblActionMode = New-Object System.Windows.Forms.Label
+    $lblActionMode.AutoSize = $false
+    $lblActionMode.Size = New-Object System.Drawing.Size(920, 22)
+    $lblActionMode.Location = New-Object System.Drawing.Point(20, 740)
+    $lblActionMode.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $form.Controls.Add($lblActionMode)
+
+    $updateActionModeLabel = {
+        if ($chkRunUninstall.Checked) {
+            $lblActionMode.Text = "Action when Continue is clicked:  Full Uninstall  -  venv and script-installed components will be removed"
+            $lblActionMode.ForeColor = [System.Drawing.Color]::OrangeRed
+            $btnContinue.Text = "Continue Uninstall"
+        } elseif ($chkRunUninstallAI.Checked) {
+            $lblActionMode.Text = "Action when Continue is clicked:  AI-only Uninstall  -  AI packages removed, core app stays intact"
+            $lblActionMode.ForeColor = [System.Drawing.Color]::DarkOrange
+            $btnContinue.Text = "Continue AI Uninstall"
+        } else {
+            $lblActionMode.Text = "Action when Continue is clicked:  Install  -  all selected components will be installed"
+            $lblActionMode.ForeColor = [System.Drawing.Color]::SeaGreen
+            $btnContinue.Text = "Continue Install"
+        }
+    }
+
     $chkRunUninstall.Add_CheckedChanged({
         if ($chkRunUninstall.Checked) {
             $chkRunUninstallAI.Checked = $false
         }
+        & $updateActionModeLabel
     })
     $chkRunUninstallAI.Add_CheckedChanged({
         if ($chkRunUninstallAI.Checked) {
             $chkRunUninstall.Checked = $false
         }
+        & $updateActionModeLabel
     })
+
+    $chkVerboseOutput = New-Object System.Windows.Forms.CheckBox
+    $chkVerboseOutput.Text = "Show verbose package install output (Downloading..., Installed... lines from uv/pip)"
+    $chkVerboseOutput.Checked = (-not [bool]$script:QuietOutput)
+    $chkVerboseOutput.AutoSize = $false
+    $chkVerboseOutput.Size = New-Object System.Drawing.Size(900, 24)
+    $chkVerboseOutput.Location = New-Object System.Drawing.Point(20, 592)
+    $form.Controls.Add($chkVerboseOutput)
 
     $aiLabel = New-Object System.Windows.Forms.Label
     $aiLabel.Text = "AI backends to install"
     $aiLabel.AutoSize = $false
     $aiLabel.Size = New-Object System.Drawing.Size(300, 22)
-    $aiLabel.Location = New-Object System.Drawing.Point(20, 590)
+    $aiLabel.Location = New-Object System.Drawing.Point(20, 620)
     $form.Controls.Add($aiLabel)
 
     $aiCheckedList = New-Object System.Windows.Forms.CheckedListBox
-    $aiCheckedList.Location = New-Object System.Drawing.Point(20, 614)
-    $aiCheckedList.Size = New-Object System.Drawing.Size(920, 120)
+    $aiCheckedList.Location = New-Object System.Drawing.Point(20, 644)
+    $aiCheckedList.IntegralHeight = $false
+    $aiCheckedList.ScrollAlwaysVisible = $true
     $aiCheckedList.CheckOnClick = $true
     foreach ($def in $Definitions) {
         $label = "{0} ({1})" -f ([string]$def.display), ([string]$def.key)
         [void]$aiCheckedList.Items.Add($label)
     }
+    # Size the list to show every backend; the form itself scrolls on small displays.
+    $aiListHeight = [Math]::Max(120, ($aiCheckedList.ItemHeight * $aiCheckedList.Items.Count) + 12)
+    $aiCheckedList.Size = New-Object System.Drawing.Size(920, $aiListHeight)
     $form.Controls.Add($aiCheckedList)
+
+    # The action-mode label and button row sit below the AI list, wherever that ends up.
+    $lblActionMode.Location = New-Object System.Drawing.Point(20, (644 + $aiListHeight + 8))
+    $buttonRowY = 644 + $aiListHeight + 8 + 22 + 10
+    $form.AutoScrollMinSize = New-Object System.Drawing.Size(0, ($buttonRowY + 150))
+    try {
+        $workingHeight = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Height
+        $desiredHeight = [Math]::Min($buttonRowY + 150, $workingHeight - 40)
+        if ($desiredHeight -gt $form.Height) { $form.Height = $desiredHeight }
+    } catch { }
 
     $setAiCheckedState = {
         param([string[]]$Keys)
@@ -934,12 +1054,13 @@ function Show-InteractiveInstallerControlPanel {
         $chkSkipAiPrompt.Checked = $false
         $chkRunUninstall.Checked = $false
         $chkRunUninstallAI.Checked = $false
+        $chkVerboseOutput.Checked = $false
         $comboOptionalToolMode.SelectedItem = "prompt"
         & $setToolAutoInstallCheckedState @()
         & $setAiCheckedState @("openai-whisper")
     }
 
-    $applyFull = {
+    $applyFullAi = {
         $comboPython.SelectedItem = "auto"
         $comboFfmpeg.SelectedItem = "auto"
         $comboPkgBackend.SelectedItem = "auto"
@@ -953,6 +1074,26 @@ function Show-InteractiveInstallerControlPanel {
         $chkSkipAiPrompt.Checked = $true
         $chkRunUninstall.Checked = $false
         $chkRunUninstallAI.Checked = $false
+        $comboOptionalToolMode.SelectedItem = "prompt"
+        & $setToolAutoInstallCheckedState @()
+        & $setAiCheckedState @($Definitions | ForEach-Object { [string]$_.key })
+    }
+
+    $applyFullFeatures = {
+        $comboPython.SelectedItem = "auto"
+        $comboFfmpeg.SelectedItem = "auto"
+        $comboPkgBackend.SelectedItem = "auto"
+        $comboWingetScope.SelectedItem = "default"
+        $txtWingetLocation.Text = ""
+        $txtChocoCache.Text = ""
+        $comboMkvMethod.SelectedItem = "auto"
+        $comboHandBrakeMethod.SelectedItem = "auto"
+        $comboMakeMKVMethod.SelectedItem = "auto"
+        $chkAutoPathBridge.Checked = $true
+        $chkSkipAiPrompt.Checked = $true
+        $chkRunUninstall.Checked = $false
+        $chkRunUninstallAI.Checked = $false
+        $chkVerboseOutput.Checked = $false
         $comboOptionalToolMode.SelectedItem = "none"
         & $setToolAutoInstallCheckedState @($toolDefs | ForEach-Object { [string]$_.key })
         & $setAiCheckedState @($Definitions | ForEach-Object { [string]$_.key })
@@ -972,6 +1113,7 @@ function Show-InteractiveInstallerControlPanel {
         $chkSkipAiPrompt.Checked = $true
         $chkRunUninstall.Checked = $false
         $chkRunUninstallAI.Checked = $false
+        $chkVerboseOutput.Checked = $false
         $comboOptionalToolMode.SelectedItem = "none"
         & $setToolAutoInstallCheckedState @()
         & $setAiCheckedState @()
@@ -979,21 +1121,28 @@ function Show-InteractiveInstallerControlPanel {
 
     $btnRecommended = New-Object System.Windows.Forms.Button
     $btnRecommended.Text = "Recommended"
-    $btnRecommended.Location = New-Object System.Drawing.Point(20, 754)
+    $btnRecommended.Location = New-Object System.Drawing.Point(20, $buttonRowY)
     $btnRecommended.Size = New-Object System.Drawing.Size(120, 32)
     $btnRecommended.Add_Click({ & $applyRecommended })
     $form.Controls.Add($btnRecommended)
 
     $btnFull = New-Object System.Windows.Forms.Button
     $btnFull.Text = "Full AI"
-    $btnFull.Location = New-Object System.Drawing.Point(150, 754)
+    $btnFull.Location = New-Object System.Drawing.Point(150, $buttonRowY)
     $btnFull.Size = New-Object System.Drawing.Size(120, 32)
-    $btnFull.Add_Click({ & $applyFull })
+    $btnFull.Add_Click({ & $applyFullAi })
     $form.Controls.Add($btnFull)
+
+    $btnFullFeatures = New-Object System.Windows.Forms.Button
+    $btnFullFeatures.Text = "Full Features"
+    $btnFullFeatures.Location = New-Object System.Drawing.Point(280, $buttonRowY)
+    $btnFullFeatures.Size = New-Object System.Drawing.Size(120, 32)
+    $btnFullFeatures.Add_Click({ & $applyFullFeatures })
+    $form.Controls.Add($btnFullFeatures)
 
     $btnMinimal = New-Object System.Windows.Forms.Button
     $btnMinimal.Text = "Minimal"
-    $btnMinimal.Location = New-Object System.Drawing.Point(280, 754)
+    $btnMinimal.Location = New-Object System.Drawing.Point(410, $buttonRowY)
     $btnMinimal.Size = New-Object System.Drawing.Size(120, 32)
     $btnMinimal.Add_Click({ & $applyMinimal })
     $form.Controls.Add($btnMinimal)
@@ -1002,34 +1151,35 @@ function Show-InteractiveInstallerControlPanel {
 
     $btnContinue = New-Object System.Windows.Forms.Button
     $btnContinue.Text = "Continue Install"
-    $btnContinue.Location = New-Object System.Drawing.Point(710, 754)
-    $btnContinue.Size = New-Object System.Drawing.Size(120, 32)
+    $btnContinue.Location = New-Object System.Drawing.Point(710, $buttonRowY)
+    $btnContinue.Size = New-Object System.Drawing.Size(130, 32)
     $btnContinue.Add_Click({
-        $script:PythonInstallMethod = Normalize-InstallMethod -Value $comboPython.SelectedItem
-        $script:FfmpegInstallMethod = Normalize-InstallMethod -Value $comboFfmpeg.SelectedItem
+        $script:PythonInstallMethod = ConvertTo-InstallMethod -Value $comboPython.SelectedItem
+        $script:FfmpegInstallMethod = ConvertTo-InstallMethod -Value $comboFfmpeg.SelectedItem
         $script:PythonPackageInstallBackend = [string]$comboPkgBackend.SelectedItem
         $script:WingetInstallScope = [string]$comboWingetScope.SelectedItem
         $script:WingetInstallLocation = [string]$txtWingetLocation.Text
         $script:ChocoCacheLocation = [string]$txtChocoCache.Text
         if ($script:WingetInstallLocation) { $script:WingetInstallLocation = $script:WingetInstallLocation.Trim() }
         if ($script:ChocoCacheLocation) { $script:ChocoCacheLocation = $script:ChocoCacheLocation.Trim() }
-        $script:MkvtoolnixInstallMethod = Normalize-InstallMethod -Value $comboMkvMethod.SelectedItem
-        $script:HandBrakeInstallMethod = Normalize-InstallMethod -Value $comboHandBrakeMethod.SelectedItem
-        $script:MakeMKVInstallMethod = Normalize-InstallMethod -Value $comboMakeMKVMethod.SelectedItem
+        $script:MkvtoolnixInstallMethod = ConvertTo-InstallMethod -Value $comboMkvMethod.SelectedItem
+        $script:HandBrakeInstallMethod = ConvertTo-InstallMethod -Value $comboHandBrakeMethod.SelectedItem
+        $script:MakeMKVInstallMethod = ConvertTo-InstallMethod -Value $comboMakeMKVMethod.SelectedItem
         $script:AutoPathBridgeEnabled = [bool]$chkAutoPathBridge.Checked
         $script:SkipAiSelectionPrompt = [bool]$chkSkipAiPrompt.Checked
         $script:OptionalToolInstallMode = [string]$comboOptionalToolMode.SelectedItem
+        $script:QuietOutput = (-not [bool]$chkVerboseOutput.Checked)
 
         # Installer action mode (mutually exclusive).
         if ([bool]$chkRunUninstall.Checked) {
-            $Uninstall = $true
-            $UninstallAI = $false
+            $script:RequestedUninstall = $true
+            $script:RequestedUninstallAI = $false
         } elseif ([bool]$chkRunUninstallAI.Checked) {
-            $Uninstall = $false
-            $UninstallAI = $true
+            $script:RequestedUninstall = $false
+            $script:RequestedUninstallAI = $true
         } else {
-            $Uninstall = $false
-            $UninstallAI = $false
+            $script:RequestedUninstall = $false
+            $script:RequestedUninstallAI = $false
         }
 
         $methodSet = @(
@@ -1037,10 +1187,10 @@ function Show-InteractiveInstallerControlPanel {
                 $script:MkvtoolnixInstallMethod,
                 $script:HandBrakeInstallMethod,
                 $script:MakeMKVInstallMethod
-            ) | ForEach-Object { Normalize-InstallMethod -Value $_ } | Select-Object -Unique
+            ) | ForEach-Object { ConvertTo-InstallMethod -Value $_ } | Select-Object -Unique
         )
         if ($methodSet.Count -eq 1) {
-            $script:ToolInstallMethod = Normalize-InstallMethod -Value $methodSet[0]
+            $script:ToolInstallMethod = ConvertTo-InstallMethod -Value $methodSet[0]
         } else {
             $script:ToolInstallMethod = "auto"
         }
@@ -1072,8 +1222,8 @@ function Show-InteractiveInstallerControlPanel {
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = "Cancel"
-    $btnCancel.Location = New-Object System.Drawing.Point(840, 754)
-    $btnCancel.Size = New-Object System.Drawing.Size(100, 32)
+    $btnCancel.Location = New-Object System.Drawing.Point(850, $buttonRowY)
+    $btnCancel.Size = New-Object System.Drawing.Size(90, 32)
     $btnCancel.Add_Click({
         $script:__InstallerControlPanelSubmitted = $false
         $form.Close()
@@ -1083,18 +1233,25 @@ function Show-InteractiveInstallerControlPanel {
     $form.AcceptButton = $btnContinue
     $form.CancelButton = $btnCancel
     $form.Add_KeyDown({
-        param($sender, $e)
+        param($eventSender, $e)
         if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::R) {
             & $applyRecommended
             $e.SuppressKeyPress = $true
         } elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::F) {
-            & $applyFull
+            if ($e.Shift) {
+                & $applyFullFeatures
+            } else {
+                & $applyFullAi
+            }
             $e.SuppressKeyPress = $true
         } elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::M) {
             & $applyMinimal
             $e.SuppressKeyPress = $true
         }
     })
+
+    # Set initial mode label state now that $btnContinue exists
+    & $updateActionModeLabel
 
     [void]$form.ShowDialog()
 
@@ -1209,7 +1366,7 @@ function Read-OptionalPathValue {
     return $raw.Trim()
 }
 
-function Normalize-InstallMethod {
+function ConvertTo-InstallMethod {
     param([object]$Value)
 
     $candidate = [string]$Value
@@ -1220,13 +1377,13 @@ function Normalize-InstallMethod {
 }
 
 function Show-InteractiveInstallerMenu {
-    if ($NoMenu -or $Uninstall -or $UninstallAI) {
+    if ($NoMenu -or $script:RequestedUninstall -or $script:RequestedUninstallAI) {
         return
     }
 
     $shouldShow = $InteractiveMenu
     if (-not $shouldShow) {
-        $hasAnyAiFlag = $InstallAiAll -or $InstallAiOpenAIWhisper -or $InstallAiFasterWhisper -or $InstallAiWhisperX -or $InstallAiStableTs -or $InstallAiWhisperTimestamped -or $InstallAiSpeechBrain -or $InstallAiVosk -or $InstallAiAeneas
+        $hasAnyAiFlag = $InstallAiAll -or $InstallAiOpenAIWhisper -or $InstallAiFasterWhisper -or $InstallAiWhisperX -or $InstallAiStableTs -or $InstallAiWhisperTimestamped -or $InstallAiSpeechBrain -or $InstallAiVosk -or $InstallAiAeneas -or $InstallAiXtts
         $usingDefaultMethods = ($PythonInstallMethod -eq "auto" -and $FfmpegInstallMethod -eq "auto" -and $ToolInstallMethod -eq "auto")
         if ($usingDefaultMethods -and -not $hasAnyAiFlag -and -not $SkipAiSelectionPrompt) {
             $shouldShow = $true
@@ -1359,13 +1516,13 @@ function Show-InteractiveInstallerMenu {
             "11" { $script:ChocoCacheLocation = Read-OptionalPathValue -Title "Chocolatey cache location" -CurrentValue $script:ChocoCacheLocation }
             "12" { return }
             "13" {
-                $Uninstall = $true
-                $UninstallAI = $false
+                $script:RequestedUninstall = $true
+                $script:RequestedUninstallAI = $false
                 return
             }
             "14" {
-                $Uninstall = $false
-                $UninstallAI = $true
+                $script:RequestedUninstall = $false
+                $script:RequestedUninstallAI = $true
                 return
             }
             "15" { exit 0 }
@@ -1422,7 +1579,7 @@ function Get-ToolInstallDirFromRegistry {
                 if ([string]$props.DisplayName -match $DisplayNamePattern) {
                     $loc = [string]$props.InstallLocation
                     if ($loc -and (Test-Path -LiteralPath $loc)) { return $loc }
-                    # InstallLocation absent — derive directory from DisplayIcon or UninstallString
+                    # InstallLocation absent - derive directory from DisplayIcon or UninstallString
                     foreach ($rawVal in @([string]$props.DisplayIcon, [string]$props.UninstallString)) {
                         if (-not $rawVal) { continue }
                         # Strip leading/trailing quotes and any trailing arguments
@@ -1448,7 +1605,8 @@ function Get-OptionalVideoToolStatus {
         (Join-Path $env:ProgramFiles "HandBrake\HandBrakeCLI.exe"),
         (Join-Path ${env:ProgramFiles(x86)} "HandBrake\HandBrakeCLI.exe"),
         (Join-Path $env:LOCALAPPDATA "HandBrake\HandBrakeCLI.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\HandBrake\HandBrakeCLI.exe")
+        (Join-Path $env:LOCALAPPDATA "Programs\HandBrake\HandBrakeCLI.exe"),
+        (Join-Path $scriptDir "tools\HandBrakeCLI\HandBrakeCLI.exe")
     )
     if ($hbRegDir) { $hbFallbacks += (Join-Path $hbRegDir "HandBrakeCLI.exe") }
     # Also search the WinGet packages directory (user-scope winget installs land here for portable packages).
@@ -1498,7 +1656,7 @@ function Get-OptionalVideoToolStatus {
             command = "HandBrakeCLI"
             command_on_path = [bool](Test-CommandAvailable "HandBrakeCLI")
             display = "HandBrakeCLI"
-            winget_id = "HandBrake.HandBrakeCLI"
+            winget_id = "HandBrake.HandBrake.CLI"
             choco_id = "handbrake-cli"
             scoop_id = "handbrake-cli"
         }
@@ -1515,11 +1673,96 @@ function Get-OptionalVideoToolStatus {
     }
 }
 
+function Update-WingetSourcesOnce {
+    # Stale winget manifests are a common cause of installer download 404s
+    # (e.g. MakeMKV deletes old installers from its server after each release).
+    if ($script:WingetSourcesUpdated) { return }
+    try {
+        Write-Host "Refreshing winget sources (one-time)..." -ForegroundColor DarkGray
+        $output = & winget source update 2>&1 | Out-String
+        $script:WingetSourcesUpdated = $true
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Winget source refresh failed: $output"
+        }
+    } catch {
+        Write-Warning "Winget source refresh failed: $($_.Exception.Message)"
+    }
+}
+
+function Install-OfficialVideoTool {
+    param([string]$PackageId)
+
+    $downloadPath = ""
+    try {
+        if ($PackageId -eq "HandBrake.HandBrake.CLI") {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/HandBrake/HandBrake/releases/latest" -ErrorAction Stop
+            $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "aarch64" } else { "x86_64" }
+            $asset = @($release.assets | Where-Object { $_.name -match "^HandBrakeCLI-.+-win-$arch\.zip$" })
+            if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:([a-fA-F0-9]{64})$') {
+                throw "No unique HandBrake CLI archive with a SHA256 digest was published for $arch."
+            }
+            $expectedHash = $Matches[1]
+            $downloadUri = [uri]$asset[0].browser_download_url
+            if ($downloadUri.Scheme -ne "https" -or $downloadUri.Host -ne "github.com" -or $downloadUri.AbsolutePath -notlike "/HandBrake/HandBrake/releases/download/*") {
+                throw "Unexpected HandBrake download URL: $downloadUri"
+            }
+            $downloadPath = Join-Path $env:TEMP ("subtitle-handbrake-" + [guid]::NewGuid().ToString("N") + ".zip")
+        } elseif ($PackageId -eq "GuinpinSoft.MakeMKV") {
+            $page = Invoke-WebRequest -Uri "https://www.makemkv.com/download/" -UseBasicParsing -ErrorAction Stop
+            $link = @($page.Links | Where-Object { $_.href -match '^https://(download\.|www\.)?makemkv\.com/download/Setup_MakeMKV_v[0-9.]+\.exe$' } | Select-Object -First 1)
+            if ($link.Count -ne 1) { throw "The official MakeMKV page has no Windows installer link." }
+            $downloadUri = [uri]$link[0].href
+            $fileName = [IO.Path]::GetFileName($downloadUri.AbsolutePath)
+            $version = $fileName -replace '^Setup_MakeMKV_v', '' -replace '\.exe$', ''
+            $hashPage = Invoke-WebRequest -Uri "https://download.makemkv.com/download/makemkv-sha-$version.txt" -UseBasicParsing -ErrorAction Stop
+            if ($hashPage.Content -notmatch ("(?m)^([a-fA-F0-9]{64})\s+\*?" + [regex]::Escape($fileName) + "\s*$")) {
+                throw "The official MakeMKV checksum file has no SHA256 for $fileName."
+            }
+            $expectedHash = $Matches[1]
+            $downloadPath = Join-Path $env:TEMP ("subtitle-makemkv-" + [guid]::NewGuid().ToString("N") + ".exe")
+        } else {
+            return $false
+        }
+
+        Write-Host "Using current official download for $PackageId..." -ForegroundColor Yellow
+        Invoke-WebRequest -Uri $downloadUri -OutFile $downloadPath -UseBasicParsing -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $downloadPath -Algorithm SHA256).Hash -ine $expectedHash) {
+            throw "SHA256 mismatch for $downloadUri. Refusing to install."
+        }
+        if ($PackageId -eq "HandBrake.HandBrake.CLI") {
+            $destination = Join-Path $scriptDir "tools\HandBrakeCLI"
+            Expand-Archive -LiteralPath $downloadPath -DestinationPath $destination -Force -ErrorAction Stop
+            if (-not (Test-Path -LiteralPath (Join-Path $destination "HandBrakeCLI.exe"))) {
+                throw "The HandBrake archive did not contain HandBrakeCLI.exe."
+            }
+        } else {
+            $processArgs = @{ FilePath = $downloadPath; ArgumentList = @("/S"); Wait = $true; PassThru = $true }
+            if (-not (Test-IsAdministrator)) { $processArgs.Verb = "RunAs" }
+            $process = Start-Process @processArgs -ErrorAction Stop
+            if ($process.ExitCode -notin @(0, 3010)) { throw "MakeMKV installer exited with code $($process.ExitCode)." }
+        }
+        return $true
+    } catch {
+        Write-Warning "Official download fallback failed for ${PackageId}: $($_.Exception.Message)"
+        return $false
+    } finally {
+        if ($downloadPath -and (Test-Path -LiteralPath $downloadPath)) {
+            Remove-Item -LiteralPath $downloadPath -Force -ErrorAction Stop
+        }
+    }
+}
+
 function Install-WithWingetId {
     param([string]$PackageId)
     if (-not (Test-CommandAvailable "winget")) { return $false }
+    Update-WingetSourcesOnce
     $installArgs = @("install", "--id", $PackageId, "--exact") + (Get-WingetInstallBaseArgs)
     if (Invoke-WingetInstallCommand -CommandArgs $installArgs -AllowRetryWithoutLocation) { return $true }
+    # Some packages only publish installers for one scope; retry without --scope.
+    if ($script:WingetInstallScope -eq "user" -or $script:WingetInstallScope -eq "machine") {
+        $noScopeArgs = @("install", "--id", $PackageId, "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements")
+        if (Invoke-WingetInstallCommand -CommandArgs $noScopeArgs -AllowRetryWithoutLocation) { return $true }
+    }
     # Winget exits with a non-zero code when a package is already installed and no
     # upgrade is available. Treat that as success via a list verification.
     try {
@@ -1602,6 +1845,14 @@ function Install-OptionalSystemTool {
         }
     }
 
+    if (-not $success -and $WingetId -in @("HandBrake.HandBrake.CLI", "GuinpinSoft.MakeMKV")) {
+        $attempted += "official-download"
+        $success = Install-OfficialVideoTool -PackageId $WingetId
+        if ($success) {
+            $usedMethod = if ($WingetId -eq "HandBrake.HandBrake.CLI") { "portable" } else { "manual" }
+        }
+    }
+
     return @{
         success = $success
         install_method = $usedMethod
@@ -1609,16 +1860,57 @@ function Install-OptionalSystemTool {
     }
 }
 
+function Detect-NvidiaGpu {
+    # Try nvidia-smi first
+    $nvidiaCmd = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
+    if ($nvidiaCmd) {
+        try {
+            $output = & nvidia-smi --query-gpu=count --format=csv,noheader 2>$null | Select-Object -First 1
+            if ($output -and [int]$output -gt 0) {
+                return $true
+            }
+        } catch {
+            # Fall through to WMI
+        }
+    }
+
+    # Fallback: try WMI to detect NVIDIA GPUs
+    try {
+        $gpu = Get-WmiObject -Class Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "NVIDIA|GeForce|Quadro|Tesla|RTX" } | Select-Object -First 1
+        if ($gpu) {
+            return $true
+        }
+    } catch {
+        # Silently continue
+    }
+
+    return $false
+}
+
+function Get-TorchIndexUrl {
+    param([bool]$UseCuda)
+    
+    if ($UseCuda) {
+        # PyTorch CUDA 11.8 index (compatible with most NVIDIA drivers)
+        return "https://download.pytorch.org/whl/cu118"
+    } else {
+        # CPU-only index
+        return "https://download.pytorch.org/whl/cpu"
+    }
+}
+
 function Get-AiBackendDefinitions {
+    $voiceTranslationPackages = @("deep-translator", "edge-tts")
     return @(
-        @{ key = "openai-whisper"; display = "OpenAI Whisper (original)"; import = "whisper"; packages = @("torch", "openai-whisper", "pysubs2"); needs_vcredist = $true }
-        @{ key = "faster-whisper"; display = "faster-whisper"; import = "faster_whisper"; packages = @("faster-whisper", "pysubs2"); needs_vcredist = $true }
-        @{ key = "whisperx"; display = "WhisperX"; import = "whisperx"; packages = @("whisperx", "pysubs2"); needs_vcredist = $true }
-        @{ key = "stable-ts"; display = "stable-ts"; import = "stable_whisper"; packages = @("stable-ts", "pysubs2"); needs_vcredist = $true }
-        @{ key = "whisper-timestamped"; display = "whisper-timestamped"; import = "whisper_timestamped"; packages = @("whisper-timestamped", "pysubs2"); needs_vcredist = $true }
-        @{ key = "speechbrain"; display = "SpeechBrain"; import = "speechbrain"; packages = @("speechbrain", "soundfile", "pysubs2"); needs_vcredist = $true }
-        @{ key = "vosk"; display = "Vosk"; import = "vosk"; packages = @("vosk", "pysubs2"); needs_vcredist = $false }
-        @{ key = "aeneas"; display = "Aeneas"; import = "aeneas"; packages = @("aeneas", "pysubs2"); needs_vcredist = $false }
+        @{ key = "openai-whisper"; display = "OpenAI Whisper (original)"; import = "whisper"; packages = @("torch", "openai-whisper", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $true }
+        @{ key = "faster-whisper"; display = "faster-whisper"; import = "faster_whisper"; packages = @("faster-whisper", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $true }
+        @{ key = "whisperx"; display = "WhisperX"; import = "whisperx"; packages = @("whisperx", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $true }
+        @{ key = "stable-ts"; display = "stable-ts"; import = "stable_whisper"; packages = @("stable-ts", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $true }
+        @{ key = "whisper-timestamped"; display = "whisper-timestamped"; import = "whisper_timestamped"; packages = @("whisper-timestamped", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $true }
+        @{ key = "speechbrain"; display = "SpeechBrain"; import = "speechbrain"; packages = @("speechbrain", "soundfile", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $true }
+        @{ key = "vosk"; display = "Vosk"; import = "vosk"; packages = @("vosk", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $false }
+        @{ key = "aeneas"; display = "Aeneas"; import = "aeneas"; packages = @("aeneas", "pysubs2") + $voiceTranslationPackages; needs_vcredist = $false }
+        @{ key = "xtts"; display = "XTTS-v2 (Coqui voice cloning)"; import = "TTS"; probe_code = "import warnings; warnings.filterwarnings('ignore'); from TTS.api import TTS as _TTS; import transformers.utils.import_utils as _iu; print('ok' if hasattr(_iu, 'is_torch_greater_or_equal') else 'missing')"; packages = @("numpy>=1.26.0,<2.0.0", "pandas>=1.4,<3.0", "transformers>=4.57,<5", "coqpit-config>=0.2.0,<0.3.0", "coqui-tts==0.27.5") + $voiceTranslationPackages; needs_vcredist = $true }
     )
 }
 
@@ -1644,6 +1936,7 @@ function Get-AiBackendSelectionFromFlags {
         "speechbrain" = [bool]$InstallAiSpeechBrain
         "vosk" = [bool]$InstallAiVosk
         "aeneas" = [bool]$InstallAiAeneas
+        "xtts" = [bool]$InstallAiXtts
     }
 
     foreach ($entry in $flagMap.GetEnumerator()) {
@@ -1656,7 +1949,7 @@ function Get-AiBackendSelectionFromFlags {
     return @{ has_flags = $hasFlags; selected = @($selected.ToArray() | Select-Object -Unique) }
 }
 
-function Prompt-AiBackendSelections {
+function Read-AiBackendSelections {
     param([array]$Definitions)
 
     if (Test-ClickSelectionAvailable) {
@@ -1702,8 +1995,27 @@ function Get-InstalledAiBackends {
     $installed = @()
     $probePrevErrorAction = $ErrorActionPreference
     foreach ($def in $Definitions) {
-        $importName = [string]$def.import
-        $probeCode = "import importlib.util as u,sys; sys.exit(0 if u.find_spec('$importName') is not None else 1)"
+        if ([string]$def.key -eq "xtts") {
+            $xttsPython = Join-Path $xttsVenvPath "Scripts\python.exe"
+            if (Test-Path $xttsPython) {
+                $xttsProbe = "import warnings; warnings.filterwarnings('ignore'); from TTS.api import TTS as _TTS; print('ok')"
+                $ErrorActionPreference = 'Continue'
+                $probe = & $xttsPython -c $xttsProbe 2>$null
+                $ErrorActionPreference = $probePrevErrorAction
+                if ($LASTEXITCODE -eq 0 -and $probe -match "ok") {
+                    $installed += "xtts"
+                    continue
+                }
+            }
+            continue
+        }
+        $probeCode = [string]$def.probe_code
+        if ([string]::IsNullOrWhiteSpace($probeCode)) {
+            $importName = [string]$def.import
+            $probeCode = "import importlib.util as u,sys; sys.exit(0 if u.find_spec('$importName') is not None else 1)"
+        } else {
+            $probeCode = "import warnings; warnings.filterwarnings('ignore'); $probeCode"
+        }
         $ErrorActionPreference = 'Continue'
         & $PythonExe -c $probeCode 2>$null | Out-Null
         $ErrorActionPreference = $probePrevErrorAction
@@ -1773,7 +2085,7 @@ function Get-EspeakNgInstallDir {
     return ""
 }
 
-function Ensure-EspeakNgForAeneas {
+function Set-EspeakNgForAeneas {
     # Installs eSpeak-NG and generates an 'espeak.lib' import library so aeneas
     # can compile its CEW C extension against the eSpeak-NG DLL.
     # Returns $true when espeak.lib is set up and CEW build can proceed;
@@ -1909,7 +2221,9 @@ function Ensure-EspeakNgForAeneas {
             }
         }
 
-        Write-Host " ready (espeak.lib generated)" -ForegroundColor Green
+        Write-Host " [ " -NoNewline -ForegroundColor White
+        Write-Host "OK" -NoNewline -ForegroundColor Green
+        Write-Host " ]" -ForegroundColor White
         return $true
 
     } catch {
@@ -1918,11 +2232,46 @@ function Ensure-EspeakNgForAeneas {
     }
 }
 
+function Install-AeneasPackage {
+    param([string]$PythonExe, [bool]$DisableCew = $false)
+
+    # New setuptools compiler APIs are incompatible with Aeneas's NumPy distutils build.
+    $prerequisiteExit = Invoke-PipInstall -PythonExe $PythonExe -Packages @("numpy>=1.26,<2", "setuptools>=65.5,<70", "wheel>=0.45,<0.46")
+    if ($prerequisiteExit -ne 0) {
+        Write-Warning "Aeneas build prerequisites failed: $script:LastPackageInstallError"
+        return $prerequisiteExit
+    }
+
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $probe = @(& $PythonExe -c "from numpy import get_include; from numpy.distutils import misc_util; import setuptools, wheel; print(misc_util.get_numpy_include_dirs())" 2>&1)
+        $probeExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($probeExit -ne 0) {
+        $script:LastPackageInstallError = "Aeneas build dependency probe failed in ${PythonExe}: $($probe -join [Environment]::NewLine)"
+        Write-Warning $script:LastPackageInstallError
+        return $probeExit
+    }
+
+    $previousCew = [Environment]::GetEnvironmentVariable("AENEAS_WITH_CEW", "Process")
+    try {
+        if ($DisableCew) { $env:AENEAS_WITH_CEW = "False" }
+        # Aeneas does not declare NumPy as a build requirement; isolated builds cannot import it.
+        return (Invoke-PipInstall -PythonExe $PythonExe -Packages @("aeneas") -ExtraArgs @("--no-build-isolation"))
+    } finally {
+        [Environment]::SetEnvironmentVariable("AENEAS_WITH_CEW", $previousCew, "Process")
+    }
+}
+
 function Install-AiBackends {
     param(
         [string]$PythonExe,
         [array]$Definitions,
-        [string[]]$SelectedBackends
+        [string[]]$SelectedBackends,
+        [bool]$UseCuda = $false
     )
 
     $selectedSet = @{}
@@ -1935,6 +2284,12 @@ function Install-AiBackends {
         return @{ installed = @(); failed = @(); attempted_packages = @() }
     }
 
+    $selectedKeys = @($selectedDefs | ForEach-Object { [string]$_.key })
+    if ($selectedKeys -contains "xtts" -and $selectedKeys -contains "whisperx") {
+        Write-Host "WARNING: XTTS and WhisperX currently have conflicting numpy/pandas requirements in a single venv." -ForegroundColor Yellow
+        Write-Host "         Installer will prioritize XTTS compatibility; WhisperX may be marked as not ready." -ForegroundColor DarkYellow
+    }
+
     $packageInstallOrder = New-Object System.Collections.Generic.List[string]
     foreach ($def in $selectedDefs) {
         foreach ($pkg in [array]$def.packages) {
@@ -1944,23 +2299,10 @@ function Install-AiBackends {
         }
     }
 
-    # aeneas build requires setuptools/wheel/numpy present in the current environment first.
-    if ($packageInstallOrder.Contains("aeneas")) {
-        if (-not $packageInstallOrder.Contains("numpy")) {
-            $packageInstallOrder.Insert(0, "numpy")
-        }
-        if (-not $packageInstallOrder.Contains("wheel")) {
-            $packageInstallOrder.Insert(0, "wheel")
-        }
-        if (-not $packageInstallOrder.Contains("setuptools")) {
-            $packageInstallOrder.Insert(0, "setuptools")
-        }
-    }
-
     Write-Host "Installing selected AI backend packages..." -ForegroundColor White
     $aeneasNoCew = $false
     if ($packageInstallOrder.Contains("aeneas")) {
-        $espeakCewReady = Ensure-EspeakNgForAeneas
+        $espeakCewReady = Set-EspeakNgForAeneas
         if (-not $espeakCewReady) {
             $aeneasNoCew = $true
             Write-Host "  aeneas will be installed without the CEW C extension (eSpeak-NG unavailable)." -ForegroundColor DarkYellow
@@ -1971,26 +2313,37 @@ function Install-AiBackends {
     foreach ($pkg in $packageInstallOrder) {
         Write-Host "  Installing $pkg..." -NoNewline -ForegroundColor Gray
         $pkgExtraArgs = @()
-        if ($pkg -eq "aeneas") {
-            $pkgExtraArgs += "--no-build-isolation"
-            if ($aeneasNoCew) {
-                # AENEAS_WITH_CEW is the variable aeneas setup.py checks (not FORCE);
-                # setting it to False prevents the C extension from being compiled.
-                $env:AENEAS_WITH_CEW = "False"
-            }
+        if ($pkg -like "numpy<*" -or $pkg -like "pandas<*") {
+            # Prevent stale wheel artifacts from leaving an ABI-mismatched numpy/pandas pair.
+            $pkgExtraArgs += "--force-reinstall"
+            $pkgExtraArgs += "--no-cache-dir"
         }
-        $pkgExit = Invoke-PipInstall -PythonExe $PythonExe -Packages @($pkg) -ExtraArgs $pkgExtraArgs
+        if ($pkg -eq "torch") {
+            # Use the appropriate PyTorch index based on GPU detection
+            $cudaBuildType = if ($UseCuda) { "CUDA" } else { "CPU" }
+            $pkgExtraArgs += "--index-url", (Get-TorchIndexUrl -UseCuda $UseCuda)
+            Write-Host " (installing $cudaBuildType build)" -NoNewline -ForegroundColor DarkCyan
+        }
         if ($pkg -eq "aeneas") {
-            Remove-Item Env:\AENEAS_WITH_CEW -ErrorAction SilentlyContinue
+            $pkgExit = Install-AeneasPackage -PythonExe $PythonExe -DisableCew $aeneasNoCew
+        } else {
+            $pkgExit = Invoke-PipInstall -PythonExe $PythonExe -Packages @($pkg) -ExtraArgs $pkgExtraArgs
         }
         if ($pkgExit -eq 0) {
             Write-Host " [ " -NoNewline -ForegroundColor White
             Write-Host "OK" -NoNewline -ForegroundColor Green
             Write-Host " ]" -ForegroundColor White
         } else {
-            Write-Host " [ " -NoNewline -ForegroundColor White
-            Write-Host " failed" -ForegroundColor Yellow
-            Write-Host " ]" -ForegroundColor White
+            if ($pkg -eq "aeneas") {
+                Write-Host " [ " -NoNewline -ForegroundColor White
+                Write-Host "OPTIONAL" -NoNewline -ForegroundColor Yellow
+                Write-Host " ] (Aeneas installation failed; continuing with other backends.)" -ForegroundColor White
+                Write-Warning $script:LastPackageInstallError
+            } else {
+                Write-Host " [ " -NoNewline -ForegroundColor White
+                Write-Host "failed" -NoNewline -ForegroundColor Red
+                Write-Host " ]" -ForegroundColor White
+            }
         }
     }
 
@@ -1998,8 +2351,13 @@ function Install-AiBackends {
     $failedBackends = @()
     $probePrevErrorAction = $ErrorActionPreference
     foreach ($def in $selectedDefs) {
-        $importName = [string]$def.import
-        $checkCode = "import warnings,importlib,sys; warnings.filterwarnings('ignore'); importlib.import_module('$importName'); print('ok')"
+        $checkCode = [string]$def.probe_code
+        if ([string]::IsNullOrWhiteSpace($checkCode)) {
+            $importName = [string]$def.import
+            $checkCode = "import warnings,importlib,sys; warnings.filterwarnings('ignore'); importlib.import_module('$importName'); print('ok')"
+        } else {
+            $checkCode = "import warnings; warnings.filterwarnings('ignore'); $checkCode"
+        }
         $ErrorActionPreference = 'Continue'
         $probe = & $PythonExe -c $checkCode 2>$null
         $ErrorActionPreference = $probePrevErrorAction
@@ -2018,7 +2376,7 @@ function Install-AiBackends {
     }
 }
 
-function Ensure-SpeechBrainAudioSupport {
+function Set-SpeechBrainAudioSupport {
     param([string]$PythonExe)
 
     Write-Host "Ensuring SpeechBrain audio backend dependencies (soundfile)..." -ForegroundColor White
@@ -2068,6 +2426,150 @@ sys.exit(0 if ok else 1)
     return $false
 }
 
+function Install-XttsDedicatedEnvironment {
+    param(
+        [string]$BasePythonCmd,
+        [string]$XttsVenvPath
+    )
+
+    Write-Host "Setting up dedicated XTTS environment (venv_xtts)..." -ForegroundColor White
+
+    $createXttsVenv = $true
+    if (Test-Path $XttsVenvPath) {
+        $existingXttsPython = Join-Path $XttsVenvPath "Scripts\python.exe"
+        if (Test-Path $existingXttsPython) {
+            $existingVersion = & $existingXttsPython -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $existingVersion -match '^3\.(10|11|12)$') {
+                $createXttsVenv = $false
+            } else {
+                Remove-Item -Path $XttsVenvPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            Remove-Item -Path $XttsVenvPath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($createXttsVenv) {
+        Invoke-Expression "$BasePythonCmd -m venv `"$XttsVenvPath`"" 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            return @{ success = $false; reason = "failed to create venv_xtts"; python = "" }
+        }
+    }
+
+    $xttsPython = Join-Path $XttsVenvPath "Scripts\python.exe"
+    if (-not (Test-Path $xttsPython)) {
+        return @{ success = $false; reason = "venv_xtts python.exe missing"; python = "" }
+    }
+
+    $verifyCode = "import warnings, importlib.metadata as _m; warnings.filterwarnings('ignore'); from TTS.api import TTS as _TTS; import transformers.utils.import_utils as _iu; _coq = [str(x).strip().lower() for x in (_m.packages_distributions().get('coqpit', []) or [])]; _legacy = any(x == 'coqpit' for x in _coq); print('ok' if (hasattr(_iu, 'is_torch_greater_or_equal') and not _legacy) else 'missing')"
+    if (-not $createXttsVenv) {
+        $torchVersionCode = "import torch; print(getattr(torch, '__version__', '0'))"
+        $torchaudioVersionCode = "import torchaudio; print(getattr(torchaudio, '__version__', '0'))"
+        $probePrevErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $torchVersionRaw = (& $xttsPython -c $torchVersionCode 2>$null | Select-Object -First 1)
+        $torchaudioVersionRaw = (& $xttsPython -c $torchaudioVersionCode 2>$null | Select-Object -First 1)
+        $ErrorActionPreference = $probePrevErrorAction
+
+        $torchMajor = 0
+        $torchMinor = 0
+        if ($torchVersionRaw -match '^(\d+)\.(\d+)') {
+            $torchMajor = [int]$matches[1]
+            $torchMinor = [int]$matches[2]
+        }
+
+        $torchCompatible = ($torchMajor -lt 2) -or ($torchMajor -eq 2 -and $torchMinor -lt 6)
+
+        $torchaudioMajor = 0
+        $torchaudioMinor = 0
+        if ($torchaudioVersionRaw -match '^(\d+)\.(\d+)') {
+            $torchaudioMajor = [int]$matches[1]
+            $torchaudioMinor = [int]$matches[2]
+        }
+        $torchaudioCompatible = ($torchaudioMajor -lt 2) -or ($torchaudioMajor -eq 2 -and $torchaudioMinor -lt 6)
+
+        if (-not $torchCompatible) {
+            Write-Host "Existing venv_xtts has torch $torchVersionRaw (requires <2.6 for XTTS compatibility). Reinstalling XTTS env packages..." -ForegroundColor Yellow
+        }
+        if (-not $torchaudioCompatible) {
+            Write-Host "Existing venv_xtts has torchaudio $torchaudioVersionRaw (requires <2.6 for XTTS compatibility). Reinstalling XTTS env packages..." -ForegroundColor Yellow
+        }
+
+        $probePrevErrorAction = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $existingProbe = & $xttsPython -c $verifyCode 2>$null
+        $ErrorActionPreference = $probePrevErrorAction
+        if ($torchCompatible -and $torchaudioCompatible -and $LASTEXITCODE -eq 0 -and $existingProbe -match "ok") {
+            return @{ success = $true; reason = "already_ready"; python = $xttsPython; reused = $true }
+        }
+    }
+
+    $null = Invoke-PipInstall -PythonExe $xttsPython -Packages @("pip", "setuptools", "wheel") -Upgrade
+
+    # Ensure legacy 'tts' package does not shadow modern coqui-tts modules.
+    # Ignore failures because packages may not be present.
+    $nativePrevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $xttsPython -m pip uninstall -y tts coqui-tts coqpit coqpit-config *> $null
+    $ErrorActionPreference = $nativePrevErrorAction
+
+    # Install a consistent modern XTTS stack.
+    $xttsPackages = @(
+        "torch<2.6.0",
+        "torchaudio<2.6.0",
+        "numpy>=1.26.0,<2.0.0",
+        "pandas>=1.4,<3.0",
+        "coqpit-config>=0.2.0,<0.3.0",
+        "coqui-tts==0.27.5",
+        "transformers>=4.57,<5",
+        "deep-translator",
+        "edge-tts"
+    )
+
+    foreach ($pkg in $xttsPackages) {
+        $extraArgs = @()
+        if (-not $createXttsVenv) {
+            # Reusing an existing venv: only force-reinstall torch/torchaudio when
+            # they were found to be at an incompatible version.
+            if (($pkg -like "torch<*" -and -not $torchCompatible) -or
+                ($pkg -like "torchaudio<*" -and -not $torchaudioCompatible)) {
+                $extraArgs += "--force-reinstall"
+                $extraArgs += "--no-cache-dir"
+            }
+            if ($pkg -like "transformers>*" -or $pkg -like "coqui-tts*" -or $pkg -like "coqpit-config*") {
+                $extraArgs += "--force-reinstall"
+            }
+        }
+        $exitCode = Invoke-PipInstall -PythonExe $xttsPython -Packages @($pkg) -ExtraArgs $extraArgs
+        if ($exitCode -ne 0) {
+            return @{ success = $false; reason = "failed installing $pkg in venv_xtts"; python = $xttsPython }
+        }
+    }
+
+    # coqui-tts-trainer may pull legacy 'coqpit'; remove it so TTS import does not fail.
+    $nativePrevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $xttsPython -m pip uninstall -y coqpit *> $null
+    $ErrorActionPreference = $nativePrevErrorAction
+
+    # Re-pin transformers last in case coqui-tts upgraded it to a 5.x build,
+    # and keep numpy constrained to <2 for gruut/coqui compatibility.
+    $transformersRepinExit = Invoke-PipInstall -PythonExe $xttsPython -Packages @("numpy>=1.26.0,<2.0.0", "transformers>=4.57,<5") -ExtraArgs @("--force-reinstall")
+    if ($transformersRepinExit -ne 0) {
+        return @{ success = $false; reason = "failed re-pinning transformers in venv_xtts"; python = $xttsPython }
+    }
+
+    $probePrevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $probe = & $xttsPython -c $verifyCode 2>$null
+    $ErrorActionPreference = $probePrevErrorAction
+    if ($LASTEXITCODE -ne 0 -or $probe -notmatch "ok") {
+        return @{ success = $false; reason = "XTTS import verification failed in venv_xtts"; python = $xttsPython; reused = $false }
+    }
+
+    return @{ success = $true; reason = ""; python = $xttsPython; reused = $false }
+}
+
 function Test-VCRedist {
     # Check for Visual C++ Redistributable 2015-2022 (required for PyTorch)
     # Check multiple registry paths for different VC++ versions
@@ -2108,7 +2610,7 @@ function Test-VCRedist {
                 }
             } catch { }
         }
-        # Registry fallback — .NET 5+ writes version keys here
+        # Registry fallback - .NET 5+ writes version keys here
         $regBase = "HKLM:\SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App"
         if (Test-Path $regBase) {
             $versions = Get-ChildItem $regBase -ErrorAction SilentlyContinue
@@ -2440,7 +2942,7 @@ function Install-MsvcBuildToolsWithBootstrapper {
         return $false
     }
 
-    $args = @(
+    $bootstrapperArgs = @(
         "--quiet",
         "--wait",
         "--norestart",
@@ -2450,12 +2952,12 @@ function Install-MsvcBuildToolsWithBootstrapper {
     )
 
     if ($CachePath) {
-        $args += "--path", "cache=$CachePath"
+        $bootstrapperArgs += "--path", "cache=$CachePath"
     }
 
     try {
         Write-Host "Installing Microsoft C++ Build Tools via Visual Studio bootstrapper fallback..." -ForegroundColor Yellow
-        $proc = Start-Process -FilePath $bootstrapperExe -ArgumentList $args -Wait -NoNewWindow -PassThru
+        $proc = Start-Process -FilePath $bootstrapperExe -ArgumentList $bootstrapperArgs -Wait -NoNewWindow -PassThru
         if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {
             return $true
         }
@@ -2468,11 +2970,64 @@ function Install-MsvcBuildToolsWithBootstrapper {
     }
 }
 
+function Stop-StaleVisualStudioInstallerProcesses {
+    # Kill VS installer processes that may have been left running from a previous
+    # aborted installation attempt.  These block any subsequent choco/winget/
+    # bootstrapper install with "There are Visual Studio installer processes
+    # already running."
+    $vsProcessNames = @(
+        "vs_setup_bootstrapper",
+        "vs_installer",
+        "vs_bootstrapper"
+    )
+
+    # "setup" is ambiguous - only target it when it lives inside the VS Installer
+    # directory to avoid killing unrelated setup.exe processes.
+    $vsInstallerDir = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer"
+
+    $killed = @()
+
+    foreach ($name in $vsProcessNames) {
+        $procs = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+        foreach ($p in $procs) {
+            try {
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                $killed += "$name (PID $($p.Id))"
+            } catch { }
+        }
+    }
+
+    # Targeted "setup" kill: only processes whose executable is inside the VS
+    # installer folder.  Use CIM instead of $p.MainModule.FileName because
+    # accessing MainModule on elevated 64-bit processes from a lower-trust shell
+    # raises Access Denied and silently skips the kill.
+    $setupProcs = @(Get-Process -Name "setup" -ErrorAction SilentlyContinue)
+    foreach ($p in $setupProcs) {
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $($p.Id)" -ErrorAction SilentlyContinue
+            $exePath = if ($cim) { [string]$cim.ExecutablePath } else { "" }
+            if ($exePath -and $exePath.StartsWith($vsInstallerDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                $killed += "setup (PID $($p.Id))"
+            }
+        } catch { }
+    }
+
+    if ($killed.Count -gt 0) {
+        Write-Host "Terminated stale Visual Studio installer process(es): $($killed -join ', ')" -ForegroundColor DarkYellow
+        Start-Sleep -Seconds 3
+    }
+}
+
 function Install-MsvcBuildTools {
     param(
         [ValidateSet("auto", "winget", "choco")]
         [string]$Method = "auto"
     )
+
+    # Kill any VS installer processes left over from a previous aborted attempt
+    # before touching the installer state.
+    Stop-StaleVisualStudioInstallerProcesses
 
     $attempted = @()
     $usedMethod = ""
@@ -2525,6 +3080,15 @@ function Install-MsvcBuildTools {
                         $success = $true
                         break
                     }
+                    # winget exits non-zero with "No available upgrade found" when
+                    # Build Tools are already installed at the right version.
+                    # Verify actual tool presence before falling through to choco.
+                    if (Test-MsvcBuildTools) {
+                        Write-Host "Microsoft C++ Build Tools already present (no upgrade needed)." -ForegroundColor Green
+                        $usedMethod = "winget"
+                        $success = $true
+                        break
+                    }
                 } catch {
                     # Try next method.
                 }
@@ -2564,7 +3128,7 @@ function Install-MsvcBuildTools {
     }
 
     if ($success) {
-        Refresh-ProcessPathFromRegistry
+        Update-ProcessPathFromRegistry
         Start-Sleep -Seconds 2
         $success = Test-MsvcBuildTools
     }
@@ -2578,8 +3142,8 @@ function Install-MsvcBuildTools {
 
 function Install-VCRedistWithWinget {
     Write-Host "Installing Visual C++ Redistributable via winget..." -ForegroundColor Yellow
-    $args = @("install", "--id", "Microsoft.VCRedist.2015+.x64", "--exact") + (Get-WingetInstallBaseArgs)
-    if (Invoke-WingetInstallCommand -CommandArgs $args -AllowRetryWithoutLocation) {
+    $wingetArgs = @("install", "--id", "Microsoft.VCRedist.2015+.x64", "--exact") + (Get-WingetInstallBaseArgs)
+    if (Invoke-WingetInstallCommand -CommandArgs $wingetArgs -AllowRetryWithoutLocation) {
         Write-Host "Visual C++ Redistributable ready via winget." -ForegroundColor Green
         return $true
     }
@@ -2640,7 +3204,7 @@ function Install-VCRedist {
             
             Invoke-WebRequest -Uri $vcRedistUrl -OutFile $vcRedistInstaller -UseBasicParsing
             Write-Host "Installing Visual C++ Redistributable..." -ForegroundColor Yellow
-            $process = Start-Process -FilePath $vcRedistInstaller -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
+            $null = Start-Process -FilePath $vcRedistInstaller -ArgumentList "/install", "/quiet", "/norestart" -Wait -PassThru
             
             # Wait a moment for registry to update
             Start-Sleep -Seconds 2
@@ -2762,7 +3326,7 @@ function Install-Chocolatey {
     }
 }
 
-function Ensure-PackageManager {
+function Initialize-PackageManager {
     Write-Host "Checking for package managers" -NoNewline -ForegroundColor White
     
     if (Test-CommandAvailable "winget") {
@@ -2817,13 +3381,17 @@ function Test-IsAdministrator {
     }
 }
 
-function Should-RequestElevation {
+function Test-RequestElevationNeeded {
     if (-not $script:AutoElevationEnabled) {
         return $false
     }
 
     if (Test-IsAdministrator) {
         return $false
+    }
+
+    if ($Uninstall -or $UninstallAI) {
+        return $true
     }
 
     if ($script:WingetInstallScope -eq "machine") {
@@ -2841,25 +3409,61 @@ function Should-RequestElevation {
     return $false
 }
 
-function Request-ElevationAndRelaunch {
-    if (-not (Should-RequestElevation)) {
-        return
-    }
-
-    Write-Host "Administrator privileges are recommended for selected install options." -ForegroundColor Yellow
-    $answer = Read-Host "Relaunch installer as Administrator now? [Y/N] (default: Y)"
-    if ([string]::IsNullOrWhiteSpace("$answer")) { $answer = "Y" }
-    if ($answer -notmatch '^[Yy]') {
-        Write-Host "Continuing without elevation. Some installs may be skipped or fail." -ForegroundColor Yellow
-        return
-    }
-
-    $relaunchArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath) + (Build-ScriptRelaunchArgs)
+function Get-WindowsSudoMode {
+    # Returns 'inline' when Windows Sudo is enabled in inline mode, 'enabled' for other
+    # modes, or '' when sudo.exe is unavailable or disabled.
+    $sudoCmd = Get-Command "sudo.exe" -ErrorAction SilentlyContinue
+    if (-not $sudoCmd) { return "" }
     try {
-        Start-Process -FilePath "powershell.exe" -ArgumentList $relaunchArgs -Verb RunAs | Out-Null
-        exit 0
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $cfgOut = (& sudo.exe config 2>&1 | Out-String)
+        $cfgExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($cfgExit -ne 0 -or $cfgOut -match "(?i)disabled") { return "" }
+        if ($cfgOut -match "(?i)normal|inline") { return "inline" }
+        return "enabled"
     } catch {
-        Write-Host "Elevation request was cancelled or failed. Continuing without elevation." -ForegroundColor Yellow
+        return ""
+    }
+}
+
+function Request-ElevationAndRelaunch {
+    if (-not (Test-RequestElevationNeeded)) {
+        return
+    }
+
+    if ($Uninstall -or $UninstallAI) {
+        Write-Host "Administrator privileges are required for uninstall mode. Triggering UAC prompt..." -ForegroundColor Yellow
+    } else {
+        Write-Host "Administrator privileges are required for selected install options. Triggering UAC prompt..." -ForegroundColor Yellow
+    }
+
+    $relaunchArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath) + (New-ScriptRelaunchArgs)
+
+    # Prefer Windows Sudo in inline mode: the elevated install then runs inside THIS
+    # terminal instead of opening a new window and abandoning this one.
+    if ((Get-WindowsSudoMode) -eq "inline") {
+        Write-Host "Elevating with Windows Sudo so the install continues in this terminal..." -ForegroundColor Yellow
+        & sudo.exe powershell.exe @relaunchArgs
+        exit $LASTEXITCODE
+    }
+
+    try {
+        Write-Host "Launching an elevated installer window. This window stays open and reports the result when it finishes." -ForegroundColor Yellow
+        Write-Host "(Tip: enable Windows Sudo in Settings > System > For developers, set it to 'Inline', and the installer will elevate inside this terminal instead.)" -ForegroundColor DarkGray
+        $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $relaunchArgs -Verb RunAs -PassThru
+        $elevated.WaitForExit()
+        $elevatedExitCode = [int]$elevated.ExitCode
+        if ($elevatedExitCode -eq 0) {
+            Write-Host "Elevated installer finished successfully." -ForegroundColor Green
+        } else {
+            Write-Host "Elevated installer exited with code $elevatedExitCode. See install_all_windows.log for details." -ForegroundColor Red
+        }
+        exit $elevatedExitCode
+    } catch {
+        Write-Host "Elevation request was cancelled or failed. Exiting without running installer actions." -ForegroundColor Red
+        exit 1
     }
 }
 
@@ -3049,7 +3653,40 @@ function Install-PythonWithChoco {
 }
 
 function Install-PythonWithScoop {
-    throw "Scoop automatic Python install is not configured for the required 3.12 version. Use winget or Chocolatey."
+    Write-Host "Installing Python using Scoop..."
+
+    # If Scoop already has a suitable Python package installed, reuse it.
+    foreach ($pkg in @("python311", "python312", "python")) {
+        try {
+            $listOut = & scoop list $pkg 2>$null | Out-String
+            if ($LASTEXITCODE -eq 0 -and $listOut -match "(?im)^\s*$([regex]::Escape($pkg))\s+(\d+\.\d+)") {
+                $installedMinor = $matches[1]
+                if ($installedMinor -match '^3\.(10|11|12)$') {
+                    Write-Host "Scoop already has $pkg ($installedMinor); reusing existing installation." -ForegroundColor Green
+                    return
+                }
+            }
+        } catch {
+            # Ignore and continue probing/installing.
+        }
+    }
+
+    # Prefer a version-pinned package first; fall back to default python package.
+    foreach ($pkg in @("python311", "python")) {
+        try {
+            $proc = Start-Process scoop -ArgumentList "install", $pkg -Wait -NoNewWindow -PassThru
+            if ($proc.ExitCode -eq 0) {
+                $resolved = Wait-ForPythonCommand -Seconds 30
+                if ($resolved) {
+                    return
+                }
+            }
+        } catch {
+            # Try next package candidate.
+        }
+    }
+
+    throw "Scoop Python install failed or produced an unsupported version."
 }
 
 function Install-PythonManually {
@@ -3218,9 +3855,13 @@ function Install-Python {
 }
 
 function Repair-TorchInVenv {
-    param([string]$PythonExe)
+    param(
+        [string]$PythonExe,
+        [bool]$UseCuda = $false
+    )
 
-    Write-Host "Attempting PyTorch repair (CPU build) in current venv..." -ForegroundColor Yellow
+    $buildType = if ($UseCuda) { "CUDA" } else { "CPU" }
+    Write-Host "Attempting PyTorch repair ($buildType build) in current venv..." -ForegroundColor Yellow
 
     # Remove potentially broken Torch packages first.
     & $PythonExe -m pip uninstall -y torch torchvision torchaudio 2>&1 | Out-Null
@@ -3228,10 +3869,16 @@ function Repair-TorchInVenv {
     # Clear pip cache to avoid reusing a corrupted wheel.
     & $PythonExe -m pip cache purge 2>&1 | Out-Null
 
-    # Install a fresh CPU wheel directly from the official PyTorch CPU index.
-    & $PythonExe -m pip install --no-cache-dir --force-reinstall --index-url https://download.pytorch.org/whl/cpu torch 2>&1 | ForEach-Object {
-        if ($_ -match "Successfully installed|Requirement already satisfied|Collecting|Downloading") {
-            Write-Host "  $_" -ForegroundColor Gray
+    $indexUrl = Get-TorchIndexUrl -UseCuda $UseCuda
+
+    # Install a fresh wheel directly from the official PyTorch index.
+    if ($script:QuietOutput) {
+        & $PythonExe -m pip install --no-cache-dir --force-reinstall --index-url $indexUrl torch 2>&1 | Out-Null
+    } else {
+        & $PythonExe -m pip install --no-cache-dir --force-reinstall --index-url $indexUrl torch 2>&1 | ForEach-Object {
+            if ($_ -match "Successfully installed|Requirement already satisfied|Collecting|Downloading") {
+                Write-Host "  $_" -ForegroundColor Gray
+            }
         }
     }
 
@@ -3258,7 +3905,7 @@ function Install-UV {
     foreach ($c in $candidates) {
         if (Test-Path $c) {
             Add-UserPathEntry -PathEntry (Split-Path $c -Parent) | Out-Null
-            Refresh-ProcessPathFromRegistry
+            Update-ProcessPathFromRegistry
             return $c
         }
     }
@@ -3269,7 +3916,7 @@ function Install-UV {
             -UseBasicParsing -TimeoutSec 60
         # Redirect all streams so UV's own installer messages don't clutter output
         & ([scriptblock]::Create($installScript)) *>&1 | Out-Null
-        Refresh-ProcessPathFromRegistry
+        Update-ProcessPathFromRegistry
     } catch {
         return ""
     }
@@ -3281,7 +3928,7 @@ function Install-UV {
     foreach ($c in $candidates) {
         if (Test-Path $c) {
             Add-UserPathEntry -PathEntry (Split-Path $c -Parent) | Out-Null
-            Refresh-ProcessPathFromRegistry
+            Update-ProcessPathFromRegistry
             return $c
         }
     }
@@ -3478,14 +4125,51 @@ function Invoke-PipInstall {
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $requirementsPath = Join-Path $scriptDir "requirements.txt"
-$requirementsAIPath = Join-Path $scriptDir "requirements_ai.txt"
 $ffmpegInstallerPath = Join-Path $scriptDir "install_ffmpeg_windows.ps1"
 $subtitleToolPath = Join-Path $scriptDir "subtitle_tool.py"
 $venvPath = Join-Path $scriptDir "venv"
+$xttsVenvPath = Join-Path $scriptDir "venv_xtts"
 $manifestPath = Join-Path $scriptDir ".install_manifest.json"
 $installLogPath = Join-Path $scriptDir "install_all_windows.log"
 
 Set-Location $scriptDir
+
+function Initialize-InstallerScratchStorage {
+    param([string]$BaseDir)
+
+    $scratchRoot = Join-Path $BaseDir ".installer-scratch"
+    $tempDir = Join-Path $scratchRoot "temp"
+    $pipCacheDir = Join-Path $scratchRoot "pip-cache"
+    $uvCacheDir = Join-Path $scratchRoot "uv-cache"
+    $chocoCacheDir = Join-Path $scratchRoot "choco-cache"
+
+    foreach ($dir in @($scratchRoot, $tempDir, $pipCacheDir, $uvCacheDir, $chocoCacheDir)) {
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+    }
+
+    $script:InstallerScratchRoot = $scratchRoot
+    $env:TEMP = $tempDir
+    $env:TMP = $tempDir
+    $env:TMPDIR = $tempDir
+    $env:PIP_CACHE_DIR = $pipCacheDir
+    $env:UV_CACHE_DIR = $uvCacheDir
+
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:ChocoCacheLocation)) {
+        $chocoCacheDir = [string]$script:ChocoCacheLocation
+        if (-not (Test-Path -LiteralPath $chocoCacheDir)) {
+            New-Item -ItemType Directory -Path $chocoCacheDir -Force | Out-Null
+        }
+    } else {
+        $script:ChocoCacheLocation = $chocoCacheDir
+    }
+
+    Write-Host "Installer scratch storage set to: $scratchRoot" -ForegroundColor DarkGray
+}
+
+# Keep temp/cache writes on the script drive (e.g. D:) instead of C:.
+Initialize-InstallerScratchStorage -BaseDir $scriptDir
 
 # Start transcript so every line of output is captured to a log file.
 try {
@@ -3495,7 +4179,7 @@ try {
 }
 
 # ---------------------------------------------------------------------------
-# Verbose detail log — collects all raw subprocess output and timestamped
+# Verbose detail log - collects all raw subprocess output and timestamped
 # phase banners that would otherwise be absent from the transcript.
 # ---------------------------------------------------------------------------
 $verboseLogPath = Join-Path $scriptDir "install_verbose.log"
@@ -3503,7 +4187,7 @@ $script:verboseLogPath = $verboseLogPath
 try {
     $vLogHeader = @(
         "=================================================================",
-        "  Subtitle Tool Installer — Verbose Log",
+        "  Subtitle Tool Installer - Verbose Log",
         "  Date    : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
         "  Script  : $($MyInvocation.MyCommand.Path)",
         "  User    : $([System.Environment]::UserName)  Machine: $([System.Environment]::MachineName)",
@@ -3581,7 +4265,7 @@ Show-InteractiveInstallerMenu
 # Removes AI / IMDB-lookup packages from the venv and deletes Whisper models.
 # Leaves the core venv (PyQt6, fastapi, etc.) intact.
 # ===========================================================================
-if ($UninstallAI) {
+if ($script:RequestedUninstallAI) {
     Write-Host ""
     Write-Host "=== Uninstall AI Libraries ===" -ForegroundColor Cyan
     Write-Host ""
@@ -3596,13 +4280,15 @@ if ($UninstallAI) {
             "openai-whisper", "whisper", "pysubs2",
             "faster-whisper", "whisperx", "stable-ts", "whisper-timestamped",
             "speechbrain", "vosk", "aeneas",
+            "TTS", "coqpit", "trainer",
+            "deep-translator", "edge-tts",
             "cinemagoer", "imdbpy"
         )
 
         Write-Host "Uninstalling AI packages from venv..." -ForegroundColor White
         foreach ($pkg in $aiPackages) {
             Write-Host "  Removing $pkg..." -NoNewline -ForegroundColor Gray
-            $result = & $venvPy -m pip uninstall -y $pkg 2>&1
+            & $venvPy -m pip uninstall -y $pkg 2>&1 | Out-Null
             if ($LASTEXITCODE -eq 0) {
                 Write-Host " [ " -NoNewline -ForegroundColor White
                 Write-Host "OK" -NoNewline -ForegroundColor Green
@@ -3704,7 +4390,7 @@ if ($UninstallAI) {
 # Reads .install_manifest.json to know which system components were installed
 # by this script, then removes only those along with the venv and caches.
 # ===========================================================================
-if ($Uninstall) {
+if ($script:RequestedUninstall) {
     Write-Host ""
     Write-Host "=== Full Uninstall ===" -ForegroundColor Cyan
     Write-Host ""
@@ -3749,6 +4435,25 @@ if ($Uninstall) {
         $dotnetPreExisted = if ($mDotNetRuntime) { [bool](Get-MfstProp $mDotNetRuntime "pre_existed" $true) } else { $true }
         $dotnetMethod = if ($mDotNetRuntime) { [string](Get-MfstProp $mDotNetRuntime "install_method" "") } else { "" }
 
+    $includePreexisting = [bool]$UninstallIncludePreexisting
+    if (-not $NoPause -and -not $includePreexisting) {
+        Write-Host "" 
+        Write-Host "Optional: also uninstall packages that were already on this system before this installer." -ForegroundColor Yellow
+        $removePreexisting = Read-Host "Also remove pre-existing system packages when possible? [Y/N]"
+        if ($removePreexisting -match "^[Yy]") {
+            $includePreexisting = $true
+            Set-Variable -Name UninstallIncludePreexisting -Scope Script -Value $true
+        }
+    }
+
+    $pyMethodEffective = if ($pyMethod) { $pyMethod } elseif ($includePreexisting -and $pyPreExisted) { "auto" } else { "" }
+    $ffMethodEffective = if ($ffMethod) { $ffMethod } elseif ($includePreexisting -and $ffPreExisted) { "auto" } else { "" }
+    $vcMethodEffective = if ($vcMethod) { $vcMethod } elseif ($includePreexisting -and $vcPreExisted) { "auto" } else { "" }
+    $mkvMethodEffective = if ($mkvMethod) { $mkvMethod } elseif ($includePreexisting -and $mkvPreExisted) { "auto" } else { "" }
+    $hbMethodEffective = if ($hbMethod) { $hbMethod } elseif ($includePreexisting -and $hbPreExisted) { "auto" } else { "" }
+    $mmMethodEffective = if ($mmMethod) { $mmMethod } elseif ($includePreexisting -and $mmPreExisted) { "auto" } else { "" }
+    $dotnetMethodEffective = if ($dotnetMethod) { $dotnetMethod } elseif ($includePreexisting -and $dotnetPreExisted) { "auto" } else { "" }
+
     # Show summary of what will happen
     Write-Host "The following will always be removed:" -ForegroundColor White
     Write-Host "  - Virtual environment:  $venvPath" -ForegroundColor White
@@ -3760,42 +4465,46 @@ if ($Uninstall) {
 
     if (-not $hasMfst) {
         Write-Host "No install manifest found (.install_manifest.json)." -ForegroundColor Yellow
-        Write-Host "System packages (Python, ffmpeg, VC++) will NOT be touched." -ForegroundColor Yellow
-        Write-Host "If you want to remove them, delete them manually via Apps & Features." -ForegroundColor Yellow
+        if ($includePreexisting) {
+            Write-Host "System packages will be uninstalled best-effort via available package managers." -ForegroundColor Yellow
+        } else {
+            Write-Host "System packages (Python, ffmpeg, VC++) will NOT be touched." -ForegroundColor Yellow
+            Write-Host "If you want to remove them, delete them manually via Apps & Features." -ForegroundColor Yellow
+        }
     } else {
         Write-Host "System packages (based on install manifest):" -ForegroundColor White
-        if (-not $pyPreExisted -and $pyMethod) {
-            Write-Host "  - Python 3.11    will be uninstalled via $pyMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $pyPreExisted) -and $pyMethodEffective) {
+            Write-Host "  - Python 3.11    will be uninstalled via $pyMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - Python         was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
-        if (-not $ffPreExisted -and $ffMethod) {
-            Write-Host "  - ffmpeg         will be uninstalled via $ffMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $ffPreExisted) -and $ffMethodEffective) {
+            Write-Host "  - ffmpeg         will be uninstalled via $ffMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - ffmpeg         was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
-        if (-not $vcPreExisted -and $vcMethod) {
-            Write-Host "  - VC++ Redist    will be uninstalled via $vcMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $vcPreExisted) -and $vcMethodEffective) {
+            Write-Host "  - VC++ Redist    will be uninstalled via $vcMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - VC++ Redist    was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
-        if (-not $mkvPreExisted -and $mkvMethod) {
-            Write-Host "  - MKVToolNix     will be uninstalled via $mkvMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $mkvPreExisted) -and $mkvMethodEffective) {
+            Write-Host "  - MKVToolNix     will be uninstalled via $mkvMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - MKVToolNix     was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
-        if (-not $hbPreExisted -and $hbMethod) {
-            Write-Host "  - HandBrakeCLI   will be uninstalled via $hbMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $hbPreExisted) -and $hbMethodEffective) {
+            Write-Host "  - HandBrakeCLI   will be uninstalled via $hbMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - HandBrakeCLI   was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
-        if (-not $mmPreExisted -and $mmMethod) {
-            Write-Host "  - MakeMKV        will be uninstalled via $mmMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $mmPreExisted) -and $mmMethodEffective) {
+            Write-Host "  - MakeMKV        will be uninstalled via $mmMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - MakeMKV        was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
-        if (-not $dotnetPreExisted -and $dotnetMethod) {
-            Write-Host "  - .NET Runtime   will be uninstalled via $dotnetMethod" -ForegroundColor Cyan
+        if (($includePreexisting -or -not $dotnetPreExisted) -and $dotnetMethodEffective) {
+            Write-Host "  - .NET Runtime   will be uninstalled via $dotnetMethodEffective" -ForegroundColor Cyan
         } else {
             Write-Host "  - .NET Runtime   was already installed before this script - will NOT be touched" -ForegroundColor Gray
         }
@@ -3867,7 +4576,7 @@ if ($Uninstall) {
             Write-Host "OK" -NoNewline -ForegroundColor Green
             Write-Host " ]" -ForegroundColor White
         } else {
-            Write-Host " [ failed ]" -ForegroundColor Yellow
+            Write-Host " [ failed ]" -ForegroundColor Red
         }
     }
 
@@ -3893,13 +4602,13 @@ if ($Uninstall) {
         }
     }
 
-    # 5. Conditionally remove system packages (only what the script installed)
-    if ($hasMfst) {
+    # 5. Conditionally remove system packages.
+    if ($hasMfst -or $includePreexisting) {
         # --- Python ---
-        if (-not $pyPreExisted -and $pyMethod) {
+        if (($includePreexisting -or -not $pyPreExisted) -and $pyMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling Python 3.11 via $pyMethod..." -ForegroundColor White
-            switch ($pyMethod) {
+            Write-Host "Uninstalling Python 3.11 via $pyMethodEffective..." -ForegroundColor White
+            switch ($pyMethodEffective) {
                 "winget" {
                     winget uninstall --id Python.Python.3.11 --silent --accept-source-agreements 2>&1 | Out-Null
                     if ($LASTEXITCODE -eq 0) {
@@ -3914,17 +4623,33 @@ if ($Uninstall) {
                     choco uninstall python311 -y --remove-dependencies 2>&1 | Out-Null
                     Write-Host "  Python uninstalled via Chocolatey." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id Python.Python.3.11 --silent --accept-source-agreements 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) {
+                            winget uninstall --name "Python 3.11" --silent 2>&1 | Out-Null
+                        }
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall python311 -y --remove-dependencies 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "scoop") {
+                        scoop uninstall python311 2>&1 | Out-Null
+                        scoop uninstall python 2>&1 | Out-Null
+                    }
+                    Write-Host "  Python uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$pyMethod' - please remove Python manually via Apps & Features." -ForegroundColor Yellow
+                    Write-Host "  Install method '$pyMethodEffective' - please remove Python manually via Apps & Features." -ForegroundColor Yellow
                 }
             }
         }
 
         # --- ffmpeg ---
-        if (-not $ffPreExisted -and $ffMethod) {
+        if (($includePreexisting -or -not $ffPreExisted) -and $ffMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling ffmpeg via $ffMethod..." -ForegroundColor White
-            switch ($ffMethod) {
+            Write-Host "Uninstalling ffmpeg via $ffMethodEffective..." -ForegroundColor White
+            switch ($ffMethodEffective) {
                 "winget" {
                     winget uninstall --id Gyan.FFmpeg --silent 2>&1 | Out-Null
                     if ($LASTEXITCODE -ne 0) {
@@ -3941,17 +4666,32 @@ if ($Uninstall) {
                     scoop uninstall ffmpeg 2>&1 | Out-Null
                     Write-Host "  ffmpeg uninstalled via Scoop." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id Gyan.FFmpeg --silent 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) {
+                            winget uninstall --name "ffmpeg" --silent 2>&1 | Out-Null
+                        }
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall ffmpeg -y 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "scoop") {
+                        scoop uninstall ffmpeg 2>&1 | Out-Null
+                    }
+                    Write-Host "  ffmpeg uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$ffMethod' - please remove ffmpeg manually." -ForegroundColor Yellow
+                    Write-Host "  Install method '$ffMethodEffective' - please remove ffmpeg manually." -ForegroundColor Yellow
                 }
             }
         }
 
         # --- Visual C++ Redistributable ---
-        if (-not $vcPreExisted -and $vcMethod) {
+        if (($includePreexisting -or -not $vcPreExisted) -and $vcMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling Visual C++ Redistributable via $vcMethod..." -ForegroundColor White
-            switch ($vcMethod) {
+            Write-Host "Uninstalling Visual C++ Redistributable via $vcMethodEffective..." -ForegroundColor White
+            switch ($vcMethodEffective) {
                 "winget" {
                     winget uninstall --id Microsoft.VCRedist.2015+.x64 --silent 2>&1 | Out-Null
                     Write-Host "  VC++ Redistributable uninstalled." -ForegroundColor Green
@@ -3960,17 +4700,26 @@ if ($Uninstall) {
                     choco uninstall vcredist-all -y 2>&1 | Out-Null
                     Write-Host "  VC++ Redistributable uninstalled via Chocolatey." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id Microsoft.VCRedist.2015+.x64 --silent 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall vcredist-all -y 2>&1 | Out-Null
+                    }
+                    Write-Host "  VC++ Redistributable uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$vcMethod' - please remove VC++ manually via Apps & Features." -ForegroundColor Yellow
+                    Write-Host "  Install method '$vcMethodEffective' - please remove VC++ manually via Apps & Features." -ForegroundColor Yellow
                 }
             }
         }
 
         # --- MKVToolNix ---
-        if (-not $mkvPreExisted -and $mkvMethod) {
+        if (($includePreexisting -or -not $mkvPreExisted) -and $mkvMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling MKVToolNix via $mkvMethod..." -ForegroundColor White
-            switch ($mkvMethod) {
+            Write-Host "Uninstalling MKVToolNix via $mkvMethodEffective..." -ForegroundColor White
+            switch ($mkvMethodEffective) {
                 "winget" {
                     winget uninstall --id MoritzBunkus.MKVToolNix --silent 2>&1 | Out-Null
                     Write-Host "  MKVToolNix uninstall attempted." -ForegroundColor Green
@@ -3983,21 +4732,42 @@ if ($Uninstall) {
                     scoop uninstall mkvtoolnix 2>&1 | Out-Null
                     Write-Host "  MKVToolNix uninstalled via Scoop." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id MoritzBunkus.MKVToolNix --silent 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall mkvtoolnix -y 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "scoop") {
+                        scoop uninstall mkvtoolnix 2>&1 | Out-Null
+                    }
+                    Write-Host "  MKVToolNix uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$mkvMethod' - please remove MKVToolNix manually." -ForegroundColor Yellow
+                    Write-Host "  Install method '$mkvMethodEffective' - please remove MKVToolNix manually." -ForegroundColor Yellow
                 }
             }
         }
 
         # --- HandBrake ---
-        if (-not $hbPreExisted -and $hbMethod) {
+        if (($includePreexisting -or -not $hbPreExisted) -and $hbMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling HandBrake via $hbMethod..." -ForegroundColor White
-            switch ($hbMethod) {
+            Write-Host "Uninstalling HandBrake via $hbMethodEffective..." -ForegroundColor White
+            switch ($hbMethodEffective) {
+                "portable" {
+                    $portableExe = Join-Path $scriptDir "tools\HandBrakeCLI\HandBrakeCLI.exe"
+                    if (Test-Path -LiteralPath $portableExe) {
+                        Remove-Item -LiteralPath $portableExe -Force -ErrorAction Stop
+                    }
+                    Write-Host "  App-local HandBrakeCLI removed." -ForegroundColor Green
+                }
                 "winget" {
-                    winget uninstall --id HandBrake.HandBrakeCLI --silent 2>&1 | Out-Null
+                    winget uninstall --id HandBrake.HandBrake.CLI --silent 2>&1 | Out-Null
                     if ($LASTEXITCODE -ne 0) {
-                        # Legacy fallback in case old manifest tracked GUI package.
+                        # Legacy fallbacks: older installer versions used a wrong CLI id,
+                        # or the manifest tracked the GUI package.
+                        winget uninstall --id HandBrake.HandBrakeCLI --silent 2>&1 | Out-Null
                         winget uninstall --id HandBrake.HandBrake --silent 2>&1 | Out-Null
                     }
                     Write-Host "  HandBrake uninstall attempted." -ForegroundColor Green
@@ -4018,17 +4788,49 @@ if ($Uninstall) {
                     }
                     Write-Host "  HandBrake uninstalled via Scoop." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id HandBrake.HandBrake.CLI --silent 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) {
+                            winget uninstall --id HandBrake.HandBrakeCLI --silent 2>&1 | Out-Null
+                            winget uninstall --id HandBrake.HandBrake --silent 2>&1 | Out-Null
+                        }
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall handbrake-cli -y 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) {
+                            choco uninstall handbrake -y 2>&1 | Out-Null
+                        }
+                    }
+                    if (Test-CommandAvailable "scoop") {
+                        scoop uninstall handbrake-cli 2>&1 | Out-Null
+                        if ($LASTEXITCODE -ne 0) {
+                            scoop uninstall handbrake 2>&1 | Out-Null
+                        }
+                    }
+                    Write-Host "  HandBrake uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$hbMethod' - please remove HandBrake manually." -ForegroundColor Yellow
+                    Write-Host "  Install method '$hbMethodEffective' - please remove HandBrake manually." -ForegroundColor Yellow
                 }
             }
         }
 
         # --- MakeMKV ---
-        if (-not $mmPreExisted -and $mmMethod) {
+        if (($includePreexisting -or -not $mmPreExisted) -and $mmMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling MakeMKV via $mmMethod..." -ForegroundColor White
-            switch ($mmMethod) {
+            Write-Host "Uninstalling MakeMKV via $mmMethodEffective..." -ForegroundColor White
+            switch ($mmMethodEffective) {
+                "manual" {
+                    $makeMkvDir = Get-ToolInstallDirFromRegistry -DisplayNamePattern "(?i)^MakeMKV"
+                    $uninstaller = if ($makeMkvDir) { Join-Path $makeMkvDir "uninst.exe" } else { "" }
+                    if (-not $uninstaller -or -not (Test-Path -LiteralPath $uninstaller)) {
+                        Write-Warning "MakeMKV uninstaller not found. Remove MakeMKV through Windows Apps & Features."
+                    } else {
+                        $process = Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -PassThru -ErrorAction Stop
+                        if ($process.ExitCode -ne 0) { throw "MakeMKV uninstall failed with exit code $($process.ExitCode)." }
+                    }
+                }
                 "winget" {
                     winget uninstall --id GuinpinSoft.MakeMKV --silent 2>&1 | Out-Null
                     Write-Host "  MakeMKV uninstall attempted." -ForegroundColor Green
@@ -4041,17 +4843,29 @@ if ($Uninstall) {
                     scoop uninstall makemkv 2>&1 | Out-Null
                     Write-Host "  MakeMKV uninstalled via Scoop." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id GuinpinSoft.MakeMKV --silent 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall makemkv -y 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "scoop") {
+                        scoop uninstall makemkv 2>&1 | Out-Null
+                    }
+                    Write-Host "  MakeMKV uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$mmMethod' - please remove MakeMKV manually." -ForegroundColor Yellow
+                    Write-Host "  Install method '$mmMethodEffective' - please remove MakeMKV manually." -ForegroundColor Yellow
                 }
             }
         }
 
         # --- .NET Desktop Runtime ---
-        if (-not $dotnetPreExisted -and $dotnetMethod) {
+        if (($includePreexisting -or -not $dotnetPreExisted) -and $dotnetMethodEffective) {
             Write-Host ""
-            Write-Host "Uninstalling .NET Desktop Runtime via $dotnetMethod..." -ForegroundColor White
-            switch ($dotnetMethod) {
+            Write-Host "Uninstalling .NET Desktop Runtime via $dotnetMethodEffective..." -ForegroundColor White
+            switch ($dotnetMethodEffective) {
                 "winget" {
                     winget uninstall --id Microsoft.DotNet.DesktopRuntime.8 --silent 2>&1 | Out-Null
                     Write-Host "  .NET Desktop Runtime uninstalled." -ForegroundColor Green
@@ -4060,8 +4874,17 @@ if ($Uninstall) {
                     choco uninstall dotnet-desktopruntime -y 2>&1 | Out-Null
                     Write-Host "  .NET Desktop Runtime uninstalled via Chocolatey." -ForegroundColor Green
                 }
+                "auto" {
+                    if (Test-CommandAvailable "winget") {
+                        winget uninstall --id Microsoft.DotNet.DesktopRuntime.8 --silent 2>&1 | Out-Null
+                    }
+                    if (Test-CommandAvailable "choco") {
+                        choco uninstall dotnet-desktopruntime -y 2>&1 | Out-Null
+                    }
+                    Write-Host "  .NET Desktop Runtime uninstall attempted via available managers." -ForegroundColor Yellow
+                }
                 default {
-                    Write-Host "  Install method '$dotnetMethod' - please remove .NET Desktop Runtime manually via Apps & Features." -ForegroundColor Yellow
+                    Write-Host "  Install method '$dotnetMethodEffective' - please remove .NET Desktop Runtime manually via Apps & Features." -ForegroundColor Yellow
                 }
             }
         }
@@ -4113,7 +4936,7 @@ Write-Host ""
 Request-ElevationAndRelaunch
 
 # Ensure we have a package manager
-Ensure-PackageManager
+Initialize-PackageManager
 
 # Log available package managers
 Write-VerboseLogBanner "Package manager availability"
@@ -4185,6 +5008,9 @@ Write-Host "OK" -NoNewline -ForegroundColor Green
 Write-Host " ]" -ForegroundColor White
 # Log Python detection result
 $_pyDetectedVersion = Get-PythonCommandVersion $pythonCmd 2>$null
+if ($_pyDetectedVersion) {
+    Write-Host "Detected Python version: $_pyDetectedVersion" -ForegroundColor DarkGray
+}
 Write-VerboseLog -Lines @(
     "Status  : $(if ($script:PythonPreExisted) { 'pre-existed' } else { 'installed by script (method: ' + $script:PythonInstallUsed + ')' })",
     "Command : $pythonCmd",
@@ -4349,6 +5175,40 @@ $script:FailedAiBackends = @()
 $script:InstalledOptionalAiBackends = @()
 $script:FailedOptionalAiBackends = @()
 
+# Detect hardware acceleration support for PyTorch
+Write-Host ""
+Write-Host "Checking for hardware acceleration (NVIDIA GPU)..." -NoNewline -ForegroundColor White
+if ($script:HardwareAccel -eq "cuda") {
+    $script:DetectedNvidiaGpu = $true
+    Write-Host " [ " -NoNewline -ForegroundColor White
+    Write-Host "FORCED" -NoNewline -ForegroundColor Cyan
+    Write-Host " ]" -ForegroundColor White
+    $script:CudaIndexUrl = Get-TorchIndexUrl -UseCuda $true
+    Write-Host "CUDA PyTorch will be installed (forced by -HardwareAccel cuda parameter)" -ForegroundColor Cyan
+} elseif ($script:HardwareAccel -eq "cpu") {
+    $script:DetectedNvidiaGpu = $false
+    Write-Host " [ " -NoNewline -ForegroundColor White
+    Write-Host "DISABLED" -NoNewline -ForegroundColor Yellow
+    Write-Host " ]" -ForegroundColor White
+    $script:CudaIndexUrl = Get-TorchIndexUrl -UseCuda $false
+    Write-Host "CPU PyTorch will be installed (forced by -HardwareAccel cpu parameter)" -ForegroundColor Yellow
+} else {
+    $script:DetectedNvidiaGpu = Detect-NvidiaGpu
+    if ($script:DetectedNvidiaGpu) {
+        Write-Host " [ " -NoNewline -ForegroundColor White
+        Write-Host "FOUND" -NoNewline -ForegroundColor Green
+        Write-Host " ]" -ForegroundColor White
+        $script:CudaIndexUrl = Get-TorchIndexUrl -UseCuda $true
+        Write-Host "CUDA-enabled PyTorch will be installed for GPU acceleration" -ForegroundColor Green
+    } else {
+        Write-Host " [ " -NoNewline -ForegroundColor White
+        Write-Host "NOT FOUND" -NoNewline -ForegroundColor Yellow
+        Write-Host " ]" -ForegroundColor White
+        $script:CudaIndexUrl = Get-TorchIndexUrl -UseCuda $false
+        Write-Host "CPU PyTorch will be installed (no NVIDIA GPU detected)" -ForegroundColor Yellow
+    }
+}
+
 $aiSettingOverride = $null
 
 Write-Host ""
@@ -4379,7 +5239,7 @@ if ($selectedAiBackends.Count -eq 0 -and $existingAiBackends.Count -eq 0 -and -n
     Write-Host ""
     Write-Host "=== AI Backend Selection ===" -ForegroundColor Cyan
     Write-Host "Install only the AI backends you want. The original Whisper backend is available as 'OpenAI Whisper (original)'." -ForegroundColor White
-    $selectedAiBackends = Prompt-AiBackendSelections -Definitions $aiDefinitions
+    $selectedAiBackends = Read-AiBackendSelections -Definitions $aiDefinitions
 }
 
 if ($selectedAiBackends.Count -gt 0) {
@@ -4437,7 +5297,26 @@ if ($selectedAiBackends.Count -gt 0) {
     }
 
     Write-VerboseLogBanner "Installing AI backend packages"
-    $aiInstallResult = Install-AiBackends -PythonExe $venvPythonCmd -Definitions $aiDefinitions -SelectedBackends $selectedAiBackends
+    $installXttsDedicated = $selectedSet.ContainsKey("xtts")
+    $mainAiBackends = @($selectedAiBackends | Where-Object { $_ -ne "xtts" })
+
+    $aiInstallResult = Install-AiBackends -PythonExe $venvPythonCmd -Definitions $aiDefinitions -SelectedBackends $mainAiBackends -UseCuda $script:DetectedNvidiaGpu
+
+    if ($installXttsDedicated) {
+        $xttsInstallResult = Install-XttsDedicatedEnvironment -BasePythonCmd $pythonCmd -XttsVenvPath $xttsVenvPath
+        if ([bool]$xttsInstallResult.success) {
+            $aiInstallResult.installed = @($aiInstallResult.installed + @("xtts") | Select-Object -Unique)
+            if ([bool]$xttsInstallResult.reused) {
+                Write-Host "XTTS dedicated environment already ready (skipped install): $([string]$xttsInstallResult.python)" -ForegroundColor Green
+            } else {
+                Write-Host "XTTS dedicated environment ready: $([string]$xttsInstallResult.python)" -ForegroundColor Green
+            }
+        } else {
+            $aiInstallResult.failed = @($aiInstallResult.failed + @("xtts") | Select-Object -Unique)
+            Write-Host "XTTS dedicated environment failed: $([string]$xttsInstallResult.reason)" -ForegroundColor Yellow
+        }
+    }
+
     $script:PipBackendForAI = if ($script:LastPackageInstallBackendUsed) { $script:LastPackageInstallBackendUsed } else { "unknown" }
     $script:InstalledAiBackends = @($aiInstallResult.installed)
     $script:FailedAiBackends = @($aiInstallResult.failed)
@@ -4454,7 +5333,7 @@ if ($selectedAiBackends.Count -gt 0) {
 
 $speechBrainRequested = ($selectedAiBackends -contains "speechbrain") -or ($existingAiBackends -contains "speechbrain")
 if ($speechBrainRequested) {
-    $speechBrainAudioReady = Ensure-SpeechBrainAudioSupport -PythonExe $venvPythonCmd
+    $speechBrainAudioReady = Set-SpeechBrainAudioSupport -PythonExe $venvPythonCmd
     if (-not $speechBrainAudioReady) {
         Write-Host "SpeechBrain may still fail to read some audio files. If needed, convert source audio to WAV/FLAC with ffmpeg." -ForegroundColor Yellow
     }
@@ -4496,6 +5375,10 @@ if ($LASTEXITCODE -ne 0) {
     Write-StatusFail "ffmpeg installation"
     throw "ffmpeg installation failed."
 }
+
+# Refresh parent process PATH from registry after child PowerShell installer completes
+# Child installer (winget/choco/scoop) may have updated system PATH, so reload it here
+Update-ProcessPathFromRegistry
 if (-not $script:FfmpegPreExisted -and (Test-Path -LiteralPath $ffmpegMethodOut)) {
     try {
         $methodFromInstaller = [string](Get-Content -LiteralPath $ffmpegMethodOut -Raw -ErrorAction SilentlyContinue)
@@ -4518,11 +5401,23 @@ Write-Host "..." -NoNewline -ForegroundColor White
 Write-Host " [ " -NoNewline -ForegroundColor White
 Write-Host "OK" -NoNewline -ForegroundColor Green
 Write-Host " ]" -ForegroundColor White
+
+# Verify ffmpeg is now accessible after PATH refresh
+$ffmpegAccessible = [bool](Test-CommandAvailable "ffmpeg")
+$ffprobePath = (Get-Command 'ffprobe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+$ffmpegPath = (Get-Command 'ffmpeg' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
+
+if (-not $ffmpegAccessible -and $script:FfmpegInstallUsed) {
+    Write-Host "WARNING: ffmpeg was installed but is not yet accessible on PATH." -ForegroundColor Yellow
+    Write-Host "Try restarting your terminal or computer for PATH changes to take full effect." -ForegroundColor DarkYellow
+}
+
 Write-VerboseLog -Lines @(
     "ffmpeg pre-existed : $script:FfmpegPreExisted",
     "install method used: $(if ($script:FfmpegInstallUsed) { $script:FfmpegInstallUsed } else { 'N/A (pre-existed)' })",
-    "ffmpeg path        : $((Get-Command 'ffmpeg' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue))",
-    "ffprobe path       : $((Get-Command 'ffprobe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue))"
+    "ffmpeg accessible  : $ffmpegAccessible",
+    "ffmpeg path        : $(if ($ffmpegPath) { $ffmpegPath } else { 'N/A' })",
+    "ffprobe path       : $(if ($ffprobePath) { $ffprobePath } else { 'N/A' })"
 ) -Prefix "  "
 
 Write-Host ""
@@ -4549,7 +5444,7 @@ if ($script:AutoPathBridgeEnabled) {
     foreach ($toolKey in @("mkvtoolnix", "handbrake", "makemkv")) {
         $tool = $videoToolsBefore[$toolKey]
         if ([bool]$tool.found -and -not [bool]$tool.command_on_path) {
-            Ensure-ToolCliReachable `
+            Set-ToolCliReachable `
                 -ToolCommand ([string]$tool.command) `
                 -DetectedBinaryPath ([string]$tool.path) `
                 -ToolDisplayName ([string]$tool.display) | Out-Null
@@ -4597,6 +5492,24 @@ if ($missingToolKeys.Count -gt 0) {
             $selectedMissingToolKeys += $toolKey
         }
     }
+
+    # Treat an explicit per-tool install method as an install request, even if
+    # the tool is not checked in the auto-install list.
+    foreach ($toolKey in $missingToolKeys) {
+        $explicitMethod = "auto"
+        if ($toolKey -eq "mkvtoolnix") {
+            $explicitMethod = [string]$script:MkvtoolnixInstallMethod
+        } elseif ($toolKey -eq "handbrake") {
+            $explicitMethod = [string]$script:HandBrakeInstallMethod
+        } elseif ($toolKey -eq "makemkv") {
+            $explicitMethod = [string]$script:MakeMKVInstallMethod
+        }
+
+        if ($explicitMethod -in @("winget", "choco", "scoop") -and ($selectedMissingToolKeys -notcontains $toolKey)) {
+            $selectedMissingToolKeys += $toolKey
+        }
+    }
+
     $selectedMissingToolKeys = @($selectedMissingToolKeys | Select-Object -Unique)
     if ($selectedMissingToolKeys.Count -gt 0) {
         Write-Host "Installer profile requested auto-install for: $($selectedMissingToolKeys -join ', ')." -ForegroundColor Cyan
@@ -4666,7 +5579,7 @@ if ($missingToolKeys.Count -gt 0) {
 
             $videoToolsAfter = Get-OptionalVideoToolStatus
             if ([bool]$videoToolsAfter[$toolKey].found -and -not [bool]$videoToolsAfter[$toolKey].command_on_path) {
-                Ensure-ToolCliReachable `
+                Set-ToolCliReachable `
                     -ToolCommand ([string]$videoToolsAfter[$toolKey].command) `
                     -DetectedBinaryPath ([string]$videoToolsAfter[$toolKey].path) `
                     -ToolDisplayName ([string]$videoToolsAfter[$toolKey].display) | Out-Null
@@ -4696,6 +5609,14 @@ if ($missingToolKeys.Count -gt 0) {
                     Write-Host "$($tool.display) found but CLI command still not reachable.$attemptedText" -ForegroundColor Yellow
                 } else {
                     Write-Host "$($tool.display) not detected after install.$attemptedText" -ForegroundColor Yellow
+                }
+                $manualToolUrls = @{
+                    mkvtoolnix = "https://mkvtoolnix.download/downloads.html"
+                    handbrake  = "https://handbrake.fr/downloads2.php"
+                    makemkv    = "https://www.makemkv.com/download/"
+                }
+                if ($manualToolUrls.ContainsKey([string]$toolKey)) {
+                    Write-Host "If package manager downloads keep failing (e.g. 404 from a stale manifest), install it manually from: $($manualToolUrls[[string]$toolKey])" -ForegroundColor DarkYellow
                 }
                 Write-Host "Configure its path later in the GUI Tooling & Diagnostics tab." -ForegroundColor DarkYellow
             }
@@ -4773,7 +5694,7 @@ Write-Host " ]" -ForegroundColor White
 Write-Host "cinemagoer (IMDB lookup)" -NoNewline -ForegroundColor White
 $previousErrorActionPreference = $ErrorActionPreference
 $ErrorActionPreference = "SilentlyContinue"
-$cinemagoerTest = & $venvPythonCmd -c "from imdb import Cinemagoer; print('ok')" 2>&1
+& $venvPythonCmd -c "from imdb import Cinemagoer; print('ok')" 2>&1 | Out-Null
 $ErrorActionPreference = $previousErrorActionPreference
 if ($LASTEXITCODE -ne 0) {
     Write-Host "..." -NoNewline -ForegroundColor White
@@ -4823,15 +5744,30 @@ $aiBackendChecks = @(
     @{label = "whisper-timestamped"; import = "whisper_timestamped"},
     @{label = "SpeechBrain"; import = "speechbrain"},
     @{label = "Vosk"; import = "vosk"},
-    @{label = "Aeneas"; import = "aeneas"}
+    @{label = "Aeneas"; import = "aeneas"},
+    @{label = "XTTS-v2 (Coqui)"; import = "TTS"; probe_code = "import warnings; warnings.filterwarnings('ignore'); from TTS.api import TTS as _TTS"}
 )
 
 $availableAiBackends = @()
 foreach ($check in $aiBackendChecks) {
     $label = [string]$check.label
-    $moduleName = [string]$check.import
+    $checkPython = $venvPythonCmd
+    if ($label -eq "XTTS-v2 (Coqui)") {
+        $xttsPython = Join-Path $xttsVenvPath "Scripts\python.exe"
+        if (Test-Path $xttsPython) {
+            $checkPython = $xttsPython
+        }
+    }
+    $checkCode = [string]$check.probe_code
+    if ([string]::IsNullOrWhiteSpace($checkCode)) {
+        $moduleName = [string]$check.import
+        $checkCode = "import importlib.util as u,sys; sys.exit(0 if u.find_spec('$moduleName') is not None else 1)"
+    }
     Write-Host "$label backend" -NoNewline -ForegroundColor White
-    & $venvPythonCmd -c "import importlib.util as u,sys; sys.exit(0 if u.find_spec('$moduleName') is not None else 1)" 2>$null | Out-Null
+    $probePrevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $checkPython -c $checkCode 2>$null | Out-Null
+    $ErrorActionPreference = $probePrevErrorAction
     if ($LASTEXITCODE -eq 0) {
         $availableAiBackends += $label
         Write-Host "..." -NoNewline -ForegroundColor White
@@ -4903,6 +5839,16 @@ $newManifest = @{
         ai_pip_backend      = if ($script:PipBackendForAI) { $script:PipBackendForAI } else { "" }
         installed_packages  = if ($script:InstalledPackageList) { @($script:InstalledPackageList) } else { @() }
     }
+    installer_preferences = @{
+        python_install_method   = [string]$script:PythonInstallMethod
+        ffmpeg_install_method   = [string]$script:FfmpegInstallMethod
+        tool_install_method     = [string]$script:ToolInstallMethod
+        winget_scope            = [string]$script:WingetInstallScope
+        winget_install_location = if ($script:WingetInstallLocation) { [string]$script:WingetInstallLocation } else { "" }
+        choco_cache_location    = if ($script:ChocoCacheLocation) { [string]$script:ChocoCacheLocation } else { "" }
+        optional_tool_mode      = [string]$script:OptionalToolInstallMode
+        optional_tool_keys      = @($script:OptionalToolAutoInstallKeys)
+    }
     ai = @{
         installed       = ($aiSettingOverride -eq $true)
         installed_backends = @($script:InstalledAiBackends)
@@ -4973,7 +5919,7 @@ try {
     }
 }
 
-Cleanup-InstallerArtifacts
+Clear-InstallerArtifacts
 
 if (-not $NoPause) {
     Write-Host ""
@@ -4981,3 +5927,5 @@ if (-not $NoPause) {
 }
 
 exit 0
+
+

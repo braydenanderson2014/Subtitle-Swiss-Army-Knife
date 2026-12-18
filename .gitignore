@@ -1,0 +1,5 @@
+# Installer and runtime scratch space
+.installer-scratch/
+.runtime-temp/
+__pycache__/
+*.pyc
