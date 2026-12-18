@@ -15,6 +15,7 @@ This tool scans video folders, removes embedded subtitle streams, and can add su
 - **External Backend Support**: Use FFmpeg, MKVToolNix (`mkvmerge`), HandBrakeCLI, and MakeMKV (`makemkvcon`) where applicable.
 - **Command Diagnostics**: Adjustable command feedback and ffmpeg/ffprobe log levels for easier troubleshooting of corrupt/truncated files.
 - **AI Subtitle Generation** (Optional): Generate subtitles from video audio using multiple backends (Whisper, faster-whisper, WhisperX, stable-ts, whisper-timestamped, SpeechBrain, Vosk, Text-to-Timestamps heuristic).
+- **AI Translate + Dub (Experimental)**: Translate to a target language (default `en`) and add a dubbed audio stream. If English sidecar subtitles exist, you can translate those first before dubbing.
 - **AI Audio Language Tagging** (Optional): Detect audio-stream language with Whisper and write stream language metadata tags.
 - FastAPI service mode with background job execution.
 
@@ -160,6 +161,9 @@ pip install -r "Python Projects/Subtitle/requirements_ai.txt"
 
 # Optional: Install extra AI backends supported by the app
 pip install faster-whisper whisperx stable-ts whisper-timestamped speechbrain vosk aeneas
+
+# Optional: Install translation + dubbing dependencies
+pip install deep-translator edge-tts
 ```
 
 Install ffmpeg on Windows manually via installer script:
@@ -241,6 +245,14 @@ The tool includes optional AI-powered subtitle generation with selectable backen
 - **Multiple Model Sizes**: For Whisper-family backends, choose from 7 models: tiny, base, small, medium, large, large-v2, large-v3
 - **90+ Languages**: Automatic language detection or manual specification
 - **Disk Space**: ~3-4GB for PyTorch base, models 72MB-2.9GB each (total up to ~10GB with all models)
+
+Generation results include `generation_source` and `ai_generated`, reflecting
+whether the selected subtitle content came from transcription or an existing
+script/OCR. These fields do not verify subtitle language or accuracy.
+The `generate_subtitles` operation also supports `translate_to_english`, which
+uses a locally installed compatible Whisper-family backend to translate audio
+directly instead of reusing an existing subtitle script. Results identify the
+intended language as English; they do not guarantee translation quality.
 
 Supported AI tooling in the app:
 
@@ -328,6 +340,29 @@ Settings are stored in `.subtitle_tool_settings.json` in the same directory as t
 
 ## CLI Usage
 
+All CLI operations accept either `--folders FOLDER [FOLDER ...]` or
+`--files FILE [FILE ...]`. `--file` is an alias for `--files`; folders and files
+cannot be combined in one invocation.
+
+```powershell
+python subtitle_cli.py scan --files "C:\working\Movie.mkv" "C:\working\Other.mkv"
+python subtitle_cli.py include --file "C:\working\Movie.mkv"
+python subtitle_cli.py sync-subtitles --file "C:\working\Movie.mkv"
+python subtitle_cli.py tag-audio-language --file "C:\working\Movie.mkv"
+```
+
+Add `--json` for subprocess use: stdout contains only one JSON result, while logs
+and other operation output go to stderr. Operation exceptions and missing
+FFmpeg/FFprobe produce JSON objects with `action` and `error` fields. Exit codes
+are `0` for success (including skipped files), `1` for reported operation failures
+or exceptions, and `2` for missing FFmpeg/FFprobe or invalid arguments. Argument
+errors use argparse's normal stderr output and do not produce a JSON result.
+Without `--json`, human-readable logs still appear alongside the JSON on stdout.
+
+```powershell
+python subtitle_cli.py scan --file "C:\working\Movie.mkv" --json
+```
+
 Scan:
 
 ```bash
@@ -398,3 +433,13 @@ curl "http://127.0.0.1:8891/jobs/<job_id>"
 - Remove mode can optionally extract embedded subtitle streams to `*.embedded_subN.srt` before stripping.
 - Include mode searches for sidecar subtitle files matching the video base name.
 - For MP4-family output files, subtitle streams are encoded as `mov_text`.
+
+## Embedded track language detection
+
+The Subtitle engine exposes read-only `detect_subtitle_languages` for embedded
+text and bitmap subtitle tracks. It skips known tags; bitmap tracks are sampled
+at up to three positions and stitched for Tesseract OCR. Results include
+unresolved tracks rather than guessing. Install `requirements_ai.txt` in the
+engine's Python environment. Bitmap OCR additionally requires the Tesseract
+executable and its language data; install English, Spanish, German, and French
+data for those languages. Audio detection uses Whisper.
